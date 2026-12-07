@@ -12,12 +12,15 @@ from vllm.logger import init_logger
 from vllm_gr.v1.attention.backends.cuda.context import (
     create_beam_context as _create_beam_context,
 )
-from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GRStageKind
 from vllm_gr.v1.beam.execution_batch import (
     BeamBatchExecutionView,
     BeamExecutionContractError,
 )
-from vllm_gr.v1.worker.cuda.v1.gpu_prefill_inputs import try_prepare_gr_prefill_inputs
+from vllm_gr.v1.worker.cuda.v1.gpu_prefill_inputs import (
+    try_prepare_gr_prefill_inputs,
+    validate_user_kv_prefill_inputs,
+)
 from vllm_gr.v1.worker.gr_context import (
     _beam_full_graph_ready,
     _beam_graph_enabled_for_run,
@@ -30,6 +33,7 @@ from vllm_gr.v1.worker.model_runner_contracts import (
     _WORKER_MODEL_FORWARD_PATCH_MARKER,
     _WORKER_PREPARE_PATCH_MARKER,
     _WORKER_SAMPLE_TOKENS_PATCH_MARKER,
+    UserKVGraphReplayRejected,
 )
 from vllm_gr.v1.worker.prefill_graph_common import scheduled_requests_are_fresh
 from vllm_gr.v1.worker.prefill_graph_runner import (
@@ -512,19 +516,29 @@ def make_patched_model_forward_gpu(_orig_model_forward):
         scheduler_output = getattr(self, "_current_scheduler_output", None)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None)
         batch_view = None
+        managed_prefill = False
+        reason = "not_prefill_graph_candidate"
         if gr_stages:
             # Decode uses its independent startup graph. A Batch Session has
             # exactly one stage descriptor whose request_ids define the
             # immutable logical order for this Prefill dispatch.
             if len(gr_stages) != 1:
+                if any(getattr(stage, "user_kv_managed", False) for stage in gr_stages.values()):
+                    raise UserKVGraphReplayRejected("CUDA user_kv requires one Prefill stage")
                 return _orig_model_forward(
                     self, input_ids=input_ids, positions=positions, *args, **kwargs
                 )
+            stage = next(iter(gr_stages.values()))
+            managed_prefill = (
+                getattr(stage, "user_kv_managed", False) and stage.kind == GRStageKind.PREFILL
+            )
             try:
-                batch_view = BeamBatchExecutionView.from_stage_metadata(
-                    next(iter(gr_stages.values()))
-                )
-            except BeamExecutionContractError:
+                batch_view = BeamBatchExecutionView.from_stage_metadata(stage)
+            except BeamExecutionContractError as exc:
+                if managed_prefill:
+                    raise UserKVGraphReplayRejected(
+                        "CUDA user_kv Prefill stage contract is invalid"
+                    ) from exc
                 logger.debug("Prefill CUDA graph fallback: invalid_batch_contract")
                 return _orig_model_forward(
                     self, input_ids=input_ids, positions=positions, *args, **kwargs
@@ -533,12 +547,20 @@ def make_patched_model_forward_gpu(_orig_model_forward):
                 return _orig_model_forward(
                     self, input_ids=input_ids, positions=positions, *args, **kwargs
                 )
+            if managed_prefill:
+                validate_user_kv_prefill_inputs(self.input_batch, scheduler_output, stage)
             if getattr(self.model_config, "enforce_eager", False):
+                if managed_prefill:
+                    raise UserKVGraphReplayRejected("CUDA user_kv Prefill requires graph mode")
                 logger.debug("Prefill CUDA graph fallback: enforce_eager")
                 return _orig_model_forward(
                     self, input_ids=input_ids, positions=positions, *args, **kwargs
                 )
-            if is_prefill_graph_enabled(self) and not hasattr(self, "_prefill_graph_runner"):
+            if (is_prefill_graph_enabled(self) or managed_prefill) and not hasattr(
+                self, "_prefill_graph_runner"
+            ):
+                if managed_prefill:
+                    raise UserKVGraphReplayRejected("CUDA user_kv Prefill runner is unavailable")
                 logger.debug("Prefill CUDA graph fallback: runner_not_initialized")
                 return _orig_model_forward(
                     self, input_ids=input_ids, positions=positions, *args, **kwargs
@@ -550,7 +572,9 @@ def make_patched_model_forward_gpu(_orig_model_forward):
                 # Dense-Prefill graphs replay only for fresh prompts.
                 and (
                     _get_gr_config(self).deployment.dense_prefill == "off"
-                    or scheduled_requests_are_fresh(self, scheduler_output)
+                    or (
+                        not managed_prefill and scheduled_requests_are_fresh(self, scheduler_output)
+                    )
                 )
             ):
                 raw_scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", [])
@@ -619,6 +643,19 @@ def make_patched_model_forward_gpu(_orig_model_forward):
                                     slot_mapping = blk_table.slot_mapping.gpu
                             except Exception as e:
                                 logger.warning("Could not get slot_mapping: %r", e)
+                        if managed_prefill:
+                            buf = p_runner.buffers.get(bucket)
+                            if (
+                                buf is None
+                                or buf.block_table_buf is None
+                                or buf.max_seq_len_bounds.get(1, 0) < stage.num_prompt_tokens
+                                or slot_mapping is None
+                                or slot_mapping.ndim != 1
+                                or slot_mapping.shape[0] < total_tokens
+                            ):
+                                raise UserKVGraphReplayRejected(
+                                    "CUDA user_kv Prefill capture or slot mapping is unavailable"
+                                )
                         output_buf = p_runner.execute_model_prefill(
                             bucket=bucket,
                             input_ids=input_ids,
@@ -655,6 +692,8 @@ def make_patched_model_forward_gpu(_orig_model_forward):
                         bucket,
                         reason,
                     )
+        if managed_prefill:
+            raise UserKVGraphReplayRejected(f"CUDA user_kv Prefill rejected: {reason}")
         return _orig_model_forward(self, input_ids=input_ids, positions=positions, *args, **kwargs)
 
     setattr(patched_model_forward, _WORKER_MODEL_FORWARD_PATCH_MARKER, True)

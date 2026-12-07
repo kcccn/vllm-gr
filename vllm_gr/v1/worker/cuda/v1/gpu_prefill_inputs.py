@@ -13,6 +13,23 @@ from numpy.typing import NDArray
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GRStageKind
 
 
+def validate_user_kv_prefill_inputs(batch: Any, output: Any, stage: Any) -> None:
+    from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+    query = output.total_num_scheduled_tokens
+    if (
+        batch.num_reqs != 1
+        or tuple(output.num_scheduled_tokens) != stage.request_ids
+        or stage.request_ids != (batch.req_ids[0],)
+        or output.num_scheduled_tokens[batch.req_ids[0]] != query
+        or query <= 0
+        or stage.num_prompt_tokens != int(batch.num_prompt_tokens[0])
+        or stage.user_kv_cached_tokens != int(batch.num_computed_tokens_cpu[0])
+        or int(batch.num_computed_tokens_cpu[0]) + query != stage.num_prompt_tokens
+    ):
+        raise UserKVGraphReplayRejected("CUDA user_kv Prefill disagrees with live request lengths")
+
+
 def try_prepare_gr_prefill_inputs(
     runner: Any, scheduler_output: Any, num_scheduled_tokens: NDArray[np.int32]
 ) -> torch.Tensor | None:
@@ -31,6 +48,8 @@ def try_prepare_gr_prefill_inputs(
     stage = stages.get(req_id)
     if stage is None or stage.kind is not GRStageKind.PREFILL:
         return None
+    if getattr(stage, "user_kv_managed", False):
+        validate_user_kv_prefill_inputs(batch, scheduler_output, stage)
     if (
         runner.device.type != "cuda"
         # vLLM 0.30 represents all multi-dimensional RoPE through uses_mrope.

@@ -270,11 +270,21 @@ the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
 
-### User-history KV residency
+## User-history KV residency
 
-Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.
-The offline Beam API retains complete pages with native prefix caching, one Ascend rank and
-dense KV group, and exact TND Prefill and fixed-width xllm Beam Decode FULL captures for one prompt.
+Retain per-user history KV pages in device memory across offline Beam requests so
+follow-up requests for the same user skip recomputing complete history pages.
+
+To enable it, set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`,
+and `max_blocks`. Managed requests require [ModelRunner V1](#modelrunner-selection),
+native prefix caching, graph replay, one rank, one dense KV group, and one prompt at a
+fixed Beam width.
+
+- **Ascend NPU**: Requires exact TND Prefill and xllm Beam Decode FULL captures.
+- **CUDA**: Set `VLLM_USE_V2_MODEL_RUNNER=0` to select V1. If the full prompt length
+  exceeds the selected bucket's default `2x` KV bound, set `gr.prefill_kv_bound` high
+  enough to cover the full prompt (see
+  [replay with prompt history](../design/feature/cuda_prefill_graph.md#replay-with-prompt-history)).
 
 Pass a `vllm_gr.user_kv.UserKVRef` via `GRLLM.beam_search(user_kv_refs=[ref])`.
 Use `history_token_digest` on all `history_length` leading tokens of the full

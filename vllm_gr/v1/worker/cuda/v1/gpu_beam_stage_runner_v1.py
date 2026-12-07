@@ -17,6 +17,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     should_replay_decode_graph,
 )
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 
 class CudaStageHooksV1(CudaStageHooks):
@@ -123,10 +124,14 @@ class CudaStageHooksV1(CudaStageHooks):
 
         batch_size = len(owner.bindings)
         cfg = _get_gr_config(worker)
+        stage = getattr(owner, "previous", None)
+        managed = stage is not None and stage.user_kv_managed
         if batch_size not in cfg.deployment.beam_batch_sizes or batch_size in getattr(
             worker, "_gr_decode_capture_failures", {}
         ):
             owner.graph = None
+            if managed:
+                raise UserKVGraphReplayRejected("CUDA user_kv Decode geometry is unavailable")
             return owner._forward()
         graph_enabled = (
             not worker.model_config.enforce_eager
@@ -143,11 +148,19 @@ class CudaStageHooksV1(CudaStageHooks):
                     owner._forward_hidden,
                     persistent_install=self.persistent_graph_install,
                 )
+            if managed and not graph.can_replay():
+                raise UserKVGraphReplayRejected(
+                    "CUDA Beam graph has no live capture for this stage"
+                )
             owner.graph = graph
+        elif managed:
+            raise UserKVGraphReplayRejected("CUDA Beam graph replay is disabled")
         if should_replay_decode_graph(worker, owner.graph):
             return _hidden_logits(owner, owner.graph.replay())
         # Eager Decode keeps the stage's ``_forward`` entry point; ``_forward``
         # publishes ``hidden`` itself when the LM head is sliced.
+        if managed:
+            raise UserKVGraphReplayRejected("CUDA user_kv Decode did not select replay")
         return owner._forward()
 
     def consume_retirement_state(

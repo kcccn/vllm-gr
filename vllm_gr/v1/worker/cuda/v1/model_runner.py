@@ -51,6 +51,14 @@ class CudaGRModelRunnerV1(GPUModelRunner):
     cancel_finished_gr = cancel_finished_stage
     gr_graph_status = _stage_graph_status
 
+    def gr_graph_runtime_stats(self):
+        from vllm_gr.v1.worker.gr_context import _get_gr_config
+
+        return {
+            "beam_max_decode_steps": int(_get_gr_config(self).beam_max_decode_steps),
+            "cuda_beam_decode_shapes": self.gr_graph_status()["captured"],
+        }
+
     def sample_gr_stage(self, grammar_output=None):
         return self._gr_gpu_stage_runner.sample(grammar_output)
 

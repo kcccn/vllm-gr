@@ -406,7 +406,7 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
                 continue
             cache = get_user_kv_cache(scheduler)
             if cache is None or len(request.items) != 1:
-                raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
+                raise GRAdmissionError("user_kv requires opt-in Beam with B=1")
             params = request.beam_params
             widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
             if any(width != params.beam_width for width in widths):
