@@ -73,6 +73,15 @@ class CudaGRModelRunnerV2(GPUModelRunner):
                 _refresh_head_cache(head, head)
             prepare_slice_cache(self)
 
+    def gr_graph_runtime_stats(self):
+        from vllm_gr.v1.worker.gr_context import _get_gr_config
+
+        return {
+            "beam_max_decode_steps": int(_get_gr_config(self).beam_max_decode_steps),
+            "cuda_beam_decode_shapes": self.gr_graph_status()["captured"],
+            "max_model_len": int(self.model_config.max_model_len),
+        }
+
     def sample_gr_stage(self, grammar_output=None):
         return self._gr_gpu_stage_runner.sample(grammar_output)
 
