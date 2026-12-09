@@ -50,9 +50,16 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
 from vllm_gr.v1.worker.cuda.stage_capture import CaptureRefusal
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runtime
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 logger = init_logger(__name__)
+
+
+def _decode_fallback(owner: GPUBeamStageRunner, managed: bool) -> torch.Tensor | None:
+    if managed:
+        raise UserKVGraphReplayRejected("CUDA user_kv Decode requires a live captured graph")
+    return owner._forward()
 
 
 class CudaStageHooksV2(CudaStageHooks):
@@ -154,19 +161,22 @@ class CudaStageHooksV2(CudaStageHooks):
         batch_size = len(owner.bindings)
         width = _active_decode_width(owner)
         cfg = _get_gr_config(worker)
+        stage = getattr(owner, "previous", None)
+        managed = stage is not None and stage.user_kv_plan is not None
         bucket = getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0)
         geometry = (batch_size, width, bucket) if bucket else (batch_size, width)
         startup = runtime.startup_refusal(batch_size, width, bucket)
         refusal = runtime.runtime_failures.get(geometry, startup)
         owner.graph = None
         if (
-            worker.model_config.enforce_eager
+            (managed and (owner.dynamic is not None or bucket != 0))
+            or worker.model_config.enforce_eager
             or not cfg.beam_graph_enabled
             or batch_size not in cfg.deployment.beam_batch_sizes
             or (refusal is not None and not refusal.stream_unavailable)
             or (runtime.capture_failed and not runtime.deferred_widths)
         ):
-            return owner._forward()
+            return _decode_fallback(owner, managed)
 
         owner.graph = self.decode_graph(batch_size, width)
         if bucket:
@@ -191,7 +201,7 @@ class CudaStageHooksV2(CudaStageHooks):
             captured_widths.update(runtime.deferred_widths)
             if width not in captured_widths and len(captured_widths) >= MAX_NPU_BEAM_GRAPH_WIDTHS:
                 owner.graph = None
-                return owner._forward()
+                return _decode_fallback(owner, managed)
             # Skip a known refusal without a device fence. If capacity changes
             # after this check, the actual acquisition failure still needs one.
             pool = capture_stream_pool(torch.cuda.current_stream(worker.device).device)
@@ -203,7 +213,7 @@ class CudaStageHooksV2(CudaStageHooks):
                         "Decode capture stream unavailable", stream_unavailable=True
                     )
                 owner.graph = None
-                return owner._forward()
+                return _decode_fallback(owner, managed)
             try:
                 owner.graph.capture(owner._forward_hidden, persistent_install=False)
             except BeamDecodeCaptureUnsupported as error:
@@ -212,22 +222,25 @@ class CudaStageHooksV2(CudaStageHooks):
                 if startup is None or not unavailable:
                     runtime.runtime_failures[geometry] = CaptureRefusal(str(error), unavailable)
                 owner.graph = None
-                logger.warning(
-                    "GR runtime Decode capture unsupported; using eager for B=%d W=%d: %s",
-                    batch_size,
-                    width,
-                    error,
-                )
-                return owner._forward()
+                if not managed:
+                    logger.warning(
+                        "GR runtime Decode capture unsupported; using eager for B=%d W=%d: %s",
+                        batch_size,
+                        width,
+                        error,
+                    )
+                return _decode_fallback(owner, managed)
             runtime.capture_failed = False
             runtime.runtime_failures.pop(geometry, None)
             if not bucket:
                 runtime.startup_shape_failures.pop((batch_size, width), None)
+        if managed and not owner.graph.can_replay():
+            return _decode_fallback(owner, managed)
         if should_replay_decode_graph_v2(
             worker, owner.graph, batch_size=batch_size, beam_width=width, prefix_bucket=bucket
         ):
             return _hidden_logits(owner, owner.graph.replay())
-        return owner._forward()
+        return _decode_fallback(owner, managed)
 
     def consume_retirement_state(
         self, scheduler_output: Any, bindings: tuple[BeamRequestBinding, ...]
@@ -279,9 +292,16 @@ class CudaStageHooksV2(CudaStageHooks):
 
         from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
             GRPrefillCudaGraphManager,
+            managed_user_kv_prefill_stage,
         )
 
         manager = getattr(worker, "cudagraph_manager", None)
+        if managed_user_kv_prefill_stage(scheduler_output) is not None and not isinstance(
+            manager, GRPrefillCudaGraphManager
+        ):
+            raise UserKVGraphReplayRejected(
+                "CUDA user_kv Prefill requires GRPrefillCudaGraphManager"
+            )
         scope = (
             manager.prefill_scope(scheduler_output)
             if isinstance(manager, GRPrefillCudaGraphManager)

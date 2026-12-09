@@ -119,6 +119,7 @@ def test_bootstrap_upload(
         assert "job_diagnostics.py" in job["command"] and "monitor_cpu.py" in job["command"]
         if key == CUDA:
             assert "test_onerec_scheduler_gpu.py" in job["command"]
+            assert "test_user_kv_cuda.py" in job["command"]
             assert "results/onerec-v1-scheduler/**/*.json" in job["artifact_paths"]
             assert "VLLM_CI_HF_TOKEN" in job["command"]
         else:

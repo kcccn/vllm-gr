@@ -38,7 +38,7 @@ steps:
       - label: "OneRec V1 Scheduler Test"
         key: l3-gpu-onerec-v1-scheduler
         depends_on: upload-merge-pipeline
-        timeout_in_minutes: 30
+        timeout_in_minutes: 35
         mirror_hardwares: l4_1
         command: >-
           mkdir -p results &&
@@ -46,6 +46,7 @@ steps:
           --run-slow --durations=10 -sv -m 'l3 and gpu_test'
           --basetemp=results/onerec-v1-scheduler
           tests/e2e/test_onerec_scheduler_gpu.py
+          tests/e2e/test_user_kv_cuda.py
         artifact_paths: "results/onerec-v1-scheduler/**/*.json"
 
   - label: "Entrypoints Test"
