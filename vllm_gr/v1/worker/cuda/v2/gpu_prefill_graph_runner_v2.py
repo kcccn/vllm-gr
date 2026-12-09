@@ -25,8 +25,10 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 
 from vllm_gr.config.models import deployment_for
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GRStageKind
 from vllm_gr.v1.forward_context import fresh_prefill_capture
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.prefill_graph_common import (
     get_default_buckets,
     get_max_context_len,
@@ -109,6 +111,17 @@ def is_prefill_phase_batch_v2(
         if require_fresh and int(computed_np[idx]) != 0:
             return False
     return True
+
+
+def managed_user_kv_prefill_stage(scheduler_output: Any) -> Any:
+    """Return the managed user_kv PREFILL stage metadata when present."""
+    stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None)
+    if not stages:
+        return None
+    for stage in stages.values():
+        if stage.kind is GRStageKind.PREFILL and getattr(stage, "user_kv_managed", False):
+            return stage
+    return None
 
 
 @dataclass(frozen=True)
@@ -306,6 +319,18 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
             num_ubatches=num_ubatches,
         )
         in_prefill = self._prefill_scope is not None
+        managed_stage = managed_user_kv_prefill_stage(self._prefill_scope) if in_prefill else None
+        if managed_stage is not None:
+            cached_tokens = managed_stage.user_kv_cached_tokens
+            if (
+                cached_tokens is None
+                or num_reqs != 1
+                or num_tokens <= 0
+                or num_tokens != managed_stage.num_prompt_tokens - cached_tokens
+            ):
+                raise UserKVGraphReplayRejected(
+                    "CUDA user_kv Prefill geometry changed before replay"
+                )
         if (
             self._capture_finished
             and 0 < num_reqs <= self.max_num_reqs
@@ -315,22 +340,39 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         ):
             index = bisect_left(self.plan.buckets, num_tokens)
             if index < len(self.plan.buckets):
-                bucket = self.plan.buckets[index]
-                full = BatchExecutionDescriptor(CUDAGraphMode.FULL, bucket, num_reqs)
-                piecewise = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, bucket, None)
-                if (
-                    in_prefill
-                    and is_prefill_phase_batch_v2(
+                if managed_stage is not None:
+                    if is_prefill_phase_batch_v2(
                         self.runner,
                         self._prefill_scope,
-                        require_fresh=self._require_fresh,
-                    )
-                    and full in self._successful
-                    and full in self.graphs
-                ):
-                    result = full
-                elif piecewise in self._successful:
-                    result = piecewise
+                        require_fresh=False,
+                    ):
+                        for bucket in self.plan.buckets[index:]:
+                            full = BatchExecutionDescriptor(CUDAGraphMode.FULL, bucket, num_reqs)
+                            if full in self._successful and full in self.graphs:
+                                result = full
+                                break
+                else:
+                    bucket = self.plan.buckets[index]
+                    full = BatchExecutionDescriptor(CUDAGraphMode.FULL, bucket, num_reqs)
+                    piecewise = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, bucket, None)
+                    if (
+                        in_prefill
+                        and is_prefill_phase_batch_v2(
+                            self.runner,
+                            self._prefill_scope,
+                            require_fresh=self._require_fresh,
+                        )
+                        and full in self._successful
+                        and full in self.graphs
+                    ):
+                        result = full
+                    elif piecewise in self._successful:
+                        result = piecewise
+        if managed_stage is not None and result.cg_mode is not CUDAGraphMode.FULL:
+            raise UserKVGraphReplayRejected(
+                f"CUDA user_kv Prefill requires a captured FULL graph "
+                f"(got {result.cg_mode.name} for B={num_reqs}, Q={num_tokens})"
+            )
         if in_prefill:
             self.dispatch_counts[result.cg_mode.name] += 1
         return result

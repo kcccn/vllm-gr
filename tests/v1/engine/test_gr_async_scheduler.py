@@ -1490,7 +1490,8 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
 
 
 @pytest.mark.l1
-def test_user_kv_decode_rejection_releases_staged_history() -> None:
+@pytest.mark.parametrize("cuda_receipt", [False, True])
+def test_user_kv_decode_rejection_releases_staged_history(cuda_receipt: bool) -> None:
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=2)
     previous, staged, tail = pool.get_new_blocks(3)
     empty = KVCacheBlocks(([],))
@@ -1578,12 +1579,19 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
         terminal_result=terminal,
         owner_generation=session.owner_generation,
     )
-    update_gr_from_output(
-        scheduler,
-        session,
-        decode,
-        SimpleNamespace(**{GR_WORKER_RESULT_ATTR: {session.session_id: rejected}}),
-    )
+    if cuda_receipt:
+        from threading import Condition
+
+        from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import AsyncGPUBeamOutput
+
+        owner = SimpleNamespace(control_drained=Condition(), control_busy=[True])
+        execution = SimpleNamespace(entries=[SimpleNamespace(metadata=sent_decode)])
+        output = AsyncGPUBeamOutput(owner, execution, 0, False, (sent_decode.dispatch_id, terminal))
+        worker_output = output.get_output()
+        assert output.get_output() is worker_output and owner.control_busy == [False]
+    else:
+        worker_output = SimpleNamespace(**{GR_WORKER_RESULT_ATTR: {session.session_id: rejected}})
+    update_gr_from_output(scheduler, session, decode, worker_output)
     assert not session._in_flight_dispatches
     assert not _gr_session_ready_to_finalize(session)
     assert state.pending is not None and staged.ref_cnt == 2

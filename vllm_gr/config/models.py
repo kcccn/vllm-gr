@@ -538,7 +538,7 @@ class GRConfig:
         default_factory=UserKVConfig,
         metadata={"gr": ConfigFieldSpec("validate_user_kv", canonical_path=("gr", "user_kv"))},
     )
-    """Opt-in history residency for single-prompt offline Ascend requests."""
+    """Opt-in history residency for single-prompt offline Beam requests."""
 
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields

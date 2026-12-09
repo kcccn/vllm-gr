@@ -44,6 +44,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
 )
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runtime
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 logger = init_logger(__name__)
@@ -120,50 +121,63 @@ class CudaStageHooksV2(CudaStageHooks):
         runtime = get_v2_runtime(worker)
         batch_size = len(owner.bindings)
         cfg = _get_gr_config(worker)
+        stage = getattr(owner, "previous", None)
+        managed = stage is not None and stage.user_kv_managed
         bucket = getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0)
         geometry = (
             (batch_size, owner.inputs.width, bucket) if bucket else (batch_size, owner.inputs.width)
         )
         if geometry in runtime.runtime_failures:
             owner.graph = None
-            return owner._forward()
-        enabled = (
-            not worker.model_config.enforce_eager
-            and cfg.beam_graph_enabled
-            and batch_size in cfg.deployment.beam_batch_sizes
-            and not runtime.capture_failed
-            and batch_size not in (runtime.startup_failures or {})
-        )
-        owner.graph = self.decode_graph(batch_size, owner.inputs.width) if enabled else None
-        if owner.graph is not None and bucket:
-            owner.graph.select(batch_size, owner.inputs.width, bucket)
-        # Dynamic sessions own per-width buffers. Rebuild after schedule/batch
-        # changes, including the first fixed-width session following them.
-        if (
-            owner.graph is not None
-            and not owner.graph.ready
-            and (bucket or owner.dynamic is not None or runtime.graphs_discarded)
-        ):
-            try:
-                owner.graph.capture(owner._forward_hidden, persistent_install=False)
-            except BeamDecodeCaptureUnsupported as error:
-                # Capture has restored the model wrapper. Drain its side stream
-                # before reusing live request buffers; unhealthy devices must fail.
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("Decode capture did not leave capture mode") from error
-                torch.accelerator.synchronize(worker.device)
-                owner.graph.discard_selected()
-                runtime.runtime_failures[geometry] = str(error)
-                owner.graph = None
-                logger.warning(
-                    "GR runtime Decode capture unsupported; using eager for B=%d W=%d: %s",
-                    batch_size,
-                    owner.inputs.width,
-                    error,
-                )
+            if not managed:
                 return owner._forward()
-        if should_replay_decode_graph_v2(worker, owner.graph, batch_size=batch_size):
+        else:
+            enabled = (
+                not worker.model_config.enforce_eager
+                and cfg.beam_graph_enabled
+                and batch_size in cfg.deployment.beam_batch_sizes
+                and not runtime.capture_failed
+                and batch_size not in (runtime.startup_failures or {})
+            )
+            owner.graph = self.decode_graph(batch_size, owner.inputs.width) if enabled else None
+            if owner.graph is not None and bucket:
+                owner.graph.select(batch_size, owner.inputs.width, bucket)
+            # Dynamic sessions own per-width buffers. Rebuild after schedule/batch
+            # changes, including the first fixed-width session following them.
+            should_rebuild = (
+                owner.dynamic is None and bucket == 0 and runtime.graphs_discarded
+                if managed
+                else (bucket or owner.dynamic is not None or runtime.graphs_discarded)
+            )
+            if owner.graph is not None and not owner.graph.ready and should_rebuild:
+                try:
+                    owner.graph.capture(owner._forward_hidden, persistent_install=False)
+                except BeamDecodeCaptureUnsupported as error:
+                    # Capture has restored the model wrapper. Drain its side stream
+                    # before reusing live request buffers; unhealthy devices must fail.
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("Decode capture did not leave capture mode") from error
+                    torch.accelerator.synchronize(worker.device)
+                    owner.graph.discard_selected()
+                    runtime.runtime_failures[geometry] = str(error)
+                    owner.graph = None
+                    if not managed:
+                        logger.warning(
+                            "GR runtime Decode capture unsupported; using eager for B=%d W=%d: %s",
+                            batch_size,
+                            owner.inputs.width,
+                            error,
+                        )
+                        return owner._forward()
+        can_replay = (
+            owner.dynamic is None and owner.graph is not None and owner.graph.can_replay()
+            if managed
+            else True
+        )
+        if can_replay and should_replay_decode_graph_v2(worker, owner.graph, batch_size=batch_size):
             return _hidden_logits(owner, owner.graph.replay())
+        if managed:
+            raise UserKVGraphReplayRejected("CUDA user_kv Decode requires a live captured graph")
         return owner._forward()
 
     def consume_retirement_state(
@@ -216,9 +230,16 @@ class CudaStageHooksV2(CudaStageHooks):
 
         from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
             GRPrefillCudaGraphManager,
+            managed_user_kv_prefill_stage,
         )
 
         manager = getattr(worker, "cudagraph_manager", None)
+        if managed_user_kv_prefill_stage(scheduler_output) is not None and not isinstance(
+            manager, GRPrefillCudaGraphManager
+        ):
+            raise UserKVGraphReplayRejected(
+                "CUDA user_kv Prefill requires GRPrefillCudaGraphManager"
+            )
         scope = (
             manager.prefill_scope(scheduler_output)
             if isinstance(manager, GRPrefillCudaGraphManager)

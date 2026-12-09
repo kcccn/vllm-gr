@@ -13,6 +13,9 @@ from ..interface import GRPlatform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.executor.abstract import Executor
+
+    from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
 
 class CudaGRPlatform(GRPlatform, CudaPlatform):
@@ -42,3 +45,13 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         report = check_vllm_runtime()
         report["platform"] = "cuda"
         return report
+
+    def validate_user_kv_startup(self, config: VllmConfig) -> None:
+        from .user_kv import validate_cuda_user_kv_startup
+
+        validate_cuda_user_kv_startup(config)
+
+    def get_user_kv_graph_policy(self, executor: Executor) -> UserKVGraphPolicy:
+        from .user_kv import load_cuda_user_kv_graph_policy
+
+        return load_cuda_user_kv_graph_policy(executor)
