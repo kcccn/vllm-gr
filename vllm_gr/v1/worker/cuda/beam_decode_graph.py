@@ -216,6 +216,11 @@ class BeamDecodeGraph:
         finally:
             self.capturing = False
 
+    def can_replay(self) -> bool:
+        """Whether the selected graph is captured against the live Beam context."""
+        binding = self._bindings.get(self.signature)
+        return binding is not None and binding[0] is self.worker._beam_context and self.ready
+
     def replay(self) -> torch.Tensor:
         binding = self._bindings.get(self.signature)
         if binding is None:

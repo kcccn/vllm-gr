@@ -261,11 +261,18 @@ the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
 
-### User-history KV residency
+## User-history KV residency
 
-Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.
-The offline Beam API retains complete pages with native prefix caching, one Ascend rank and
-dense KV group, and exact TND Prefill and fixed-width xllm Beam Decode FULL captures for one prompt.
+Retain per-user history KV pages in device memory across offline Beam requests so
+follow-up requests for the same user skip recomputing complete history pages.
+
+To enable it, set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`,
+and `max_blocks`. Managed requests require native prefix caching, graph replay, one rank,
+one dense KV group, and one prompt at a fixed Beam width.
+
+- **Ascend NPU**: Requires exact TND Prefill and xllm Beam Decode FULL captures.
+- **CUDA**: Uses CUDA ModelRunner V2 with `gr.dense_prefill: off` and requires
+  Prefill FULL and Beam Decode CUDA graph captures.
 
 Pass a `vllm_gr.user_kv.UserKVRef` via `GRLLM.beam_search(user_kv_refs=[ref])`.
 Use `history_token_digest` on all `history_length` leading tokens of the full

@@ -1,0 +1,535 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""CUDA ModelRunner V2 user-history graph admission and Worker replay contracts."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+from tests.helpers.gr_config import config_host
+from vllm_gr.config import GRConfig
+from vllm_gr.platforms.cuda.user_kv import (
+    load_cuda_user_kv_graph_policy,
+    validate_cuda_user_kv_startup,
+)
+from vllm_gr.v1.beam.batch_contracts import BeamBatchParams, BeamOutputOptions
+from vllm_gr.v1.beam.dispatch import GRDeviceStateRef, GRStageKind, GRStageMetadata
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
+from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
+    GRPrefillCudaGraphManager,
+    PrefillCapturePlan,
+)
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+
+
+def _stage(
+    *,
+    kind: GRStageKind = GRStageKind.PREFILL,
+    cached_tokens: int | None = 16,
+    managed: bool = True,
+) -> GRStageMetadata:
+    is_decode = kind is GRStageKind.DECODE
+    return GRStageMetadata(
+        session_id="s",
+        dispatch_id=1 if is_decode else 0,
+        stage_index=1 if is_decode else 0,
+        kind=kind,
+        decode_step=0 if is_decode else None,
+        is_last_stage=False,
+        input_device_state=GRDeviceStateRef("s", 0) if is_decode else None,
+        output_device_state=GRDeviceStateRef("s", 1 if is_decode else 0),
+        beam_params=BeamBatchParams(8, 2, 0.0, (), True),
+        output_options=BeamOutputOptions(8, True, True, True),
+        num_prompt_tokens=19,
+        request_ids=("req",),
+        num_prompt_tokens_by_request=(19,),
+        user_kv_cached_tokens=cached_tokens,
+        user_kv_managed=managed,
+    )
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "mode",
+    ["ok", "one_step", "device", "rank", "eager", "prefill", "decode", "batch", "dense"],
+)
+def test_cuda_v2_startup(mode: str) -> None:
+    runtime = config_host()
+    runtime.device_config = SimpleNamespace(device_type="cpu" if mode == "device" else "cuda")
+    runtime.parallel_config = SimpleNamespace(world_size=2 if mode == "rank" else 1)
+    runtime.model_config.enforce_eager = mode == "eager"
+    gr = GRConfig(
+        beam_graph_enabled=mode not in ("decode", "one_step"),
+        beam_max_decode_steps=1 if mode == "one_step" else 3,
+    )
+    replace(
+        gr,
+        deployment=replace(
+            gr.deployment,
+            prefill_graph_enabled=mode != "prefill",
+            beam_batch_sizes=(2, 4) if mode == "batch" else (1, 2, 4),
+            dense_prefill="fa2" if mode == "dense" else "off",
+        ),
+    ).write_to_vllm_config(runtime)
+    if mode in ("ok", "one_step"):
+        validate_cuda_user_kv_startup(runtime)
+    else:
+        with pytest.raises(ValueError, match="gr.user_kv"):
+            validate_cuda_user_kv_startup(runtime)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "mode",
+    [
+        "ok",
+        "one_step",
+        "workers",
+        "v1",
+        "missing_decode",
+        "nonzero_prefix",
+        "missing_steps",
+        "missing_max_len",
+        "width_mismatch",
+        "no_b1_prefill",
+    ],
+)
+def test_v2_report_and_bucket_selection(mode: str) -> None:
+    report = dict(
+        runner="CudaGRModelRunnerV1" if mode == "v1" else "CudaGRModelRunnerV2",
+        beam_max_width=8,
+        beam_max_decode_steps=1 if mode == "one_step" else 3,
+        max_model_len=256,
+        prefill_graph_captured_shapes=(
+            [[2, 32]] if mode == "no_b1_prefill" else [[1, 1], [1, 16], [2, 32], [1, 64]]
+        ),
+        cuda_beam_decode_shapes=(
+            []
+            if mode in ("missing_decode", "one_step")
+            else [[1, 8, 32]]
+            if mode == "nonzero_prefix"
+            else [[1, 4, 0]]
+            if mode == "width_mismatch"
+            else [[1, 8, 0], [2, 4, 32]]
+        ),
+    )
+    if mode == "missing_steps":
+        report.pop("beam_max_decode_steps")
+    if mode == "missing_max_len":
+        report.pop("max_model_len")
+    executor = Mock()
+    executor.collective_rpc.return_value = [report] * (2 if mode == "workers" else 1)
+    if mode not in ("ok", "one_step"):
+        with pytest.raises(ValueError, match="gr.user_kv"):
+            load_cuda_user_kv_graph_policy(executor)
+        return
+    policy = load_cuda_user_kv_graph_policy(executor)
+    policy.validate_prefill(7, 128)
+    policy.validate_prefill(64, 256)
+    policy.validate_decode_width(8)
+    for width in (0, 4, 9):
+        with pytest.raises(ValueError):
+            policy.validate_decode_width(width)
+    for query, length in [(0, 16), (17, 16), (65, 65), (16, 257)]:
+        with pytest.raises(ValueError):
+            policy.validate_prefill(query, length)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "invalid",
+    [
+        "",
+        "skipped_bucket",
+        "cached",
+        "batch",
+        "query",
+        "piecewise_only",
+        "missing_bucket",
+        "missing_req",
+    ],
+)
+def test_v2_managed_prefill_dispatch(invalid: str) -> None:
+    stage = _stage(cached_tokens=0 if invalid == "cached" else 16)
+    query_tokens = 2 if invalid == "query" else 3
+    scheduler_output = SimpleNamespace(
+        gr_stage_metadata={"req": stage},
+        num_scheduled_tokens={"req": query_tokens},
+    )
+    req_states = SimpleNamespace(
+        req_id_to_index={} if invalid == "missing_req" else {"req": 0},
+        num_computed_tokens_np=np.array([16], dtype=np.int32),
+        prompt_len=SimpleNamespace(np=np.array([19], dtype=np.int32)),
+    )
+    runner = SimpleNamespace(req_states=req_states)
+
+    manager = object.__new__(GRPrefillCudaGraphManager)
+    manager.runner = runner
+    manager.plan = PrefillCapturePlan(
+        buckets=(
+            (1,)
+            if invalid == "missing_bucket"
+            else (1, 16, 32)
+            if invalid == "skipped_bucket"
+            else (1, 16)
+        ),
+        full=True,
+        piecewise=True,
+        batch_sizes=(1,),
+        max_model_len=256,
+    )
+    manager._require_fresh = False
+    manager._prefill_scope = None
+    manager._capture_finished = True
+    manager.max_num_reqs = 2 if invalid == "batch" else 1
+    expected_bucket = 32 if invalid == "skipped_bucket" else 16
+    full_desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, expected_bucket, 1)
+    pw_desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 16, None)
+    b2_full = BatchExecutionDescriptor(CUDAGraphMode.FULL, 16, 2)
+    manager._successful = {pw_desc} if invalid == "piecewise_only" else {full_desc, pw_desc}
+    manager.graphs = {} if invalid == "piecewise_only" else {full_desc: object()}
+    if invalid == "batch":
+        manager._successful.add(b2_full)
+        manager.graphs[b2_full] = object()
+    manager.dispatch_counts = {"FULL": 0, "PIECEWISE": 0, "NONE": 0}
+
+    num_reqs = 2 if invalid == "batch" else 1
+    with manager.prefill_scope(scheduler_output):
+        if invalid and invalid != "skipped_bucket":
+            pattern = "geometry changed" if invalid in ("cached", "batch", "query") else None
+            with pytest.raises(UserKVGraphReplayRejected, match=pattern):
+                manager.dispatch(
+                    num_reqs=num_reqs, num_tokens=query_tokens, uniform_token_count=None
+                )
+        else:
+            desc = manager.dispatch(
+                num_reqs=num_reqs, num_tokens=query_tokens, uniform_token_count=None
+            )
+            assert desc == full_desc
+            assert manager.dispatch_counts["FULL"] == 1
+
+
+def test_v2_managed_prefill_requires_gr_graph_manager() -> None:
+    stage = _stage()
+    scheduler_output = SimpleNamespace(gr_stage_metadata={"req": stage})
+    worker = SimpleNamespace(cudagraph_manager=object())
+    hooks = CudaStageHooksV2(worker)
+    with pytest.raises(UserKVGraphReplayRejected, match="GRPrefillCudaGraphManager"):
+        hooks.prefill_logits(Mock(), scheduler_output)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "mode",
+    [
+        "ready",
+        "not_ready",
+        "nonzero_bucket",
+        "eager",
+        "startup_failed",
+        "runtime_failed",
+        "stale",
+        "dynamic",
+    ],
+)
+def test_v2_managed_decode(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.v1.worker import gr_context
+    from vllm_gr.v1.worker.cuda.v2 import gpu_beam_stage_runner_v2 as hooks_module
+
+    bucket = 32 if mode == "nonzero_bucket" else 0
+    runtime = SimpleNamespace(
+        capture_failed=False,
+        startup_failures={1: "failed"} if mode == "startup_failed" else {},
+        runtime_failures={(1, 8): "failed"} if mode == "runtime_failed" else {},
+        graphs_discarded=False,
+    )
+    worker = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=mode == "eager"),
+        _gr_v2_runtime=runtime,
+    )
+    hooks = CudaStageHooksV2(worker)
+    graph = Mock()
+    graph.ready = mode not in ("not_ready", "nonzero_bucket")
+    graph.can_replay.return_value = mode not in ("not_ready", "nonzero_bucket", "stale")
+    monkeypatch.setattr(hooks, "decode_graph", lambda *_: graph)
+    monkeypatch.setattr(hooks_module, "get_v2_runtime", lambda _: runtime)
+    monkeypatch.setattr(gr_context, "_get_gr_config", lambda _: GRConfig(beam_graph_enabled=True))
+    monkeypatch.setattr(hooks_module, "_hidden_logits", lambda _, x: x)
+    owner = Mock(
+        inputs=SimpleNamespace(width=8),
+        bindings=[1],
+        dynamic=object() if mode == "dynamic" else None,
+        previous=SimpleNamespace(user_kv_managed=True),
+        metadata=SimpleNamespace(prefix_length_bucket=bucket),
+        graph=None,
+    )
+    if mode != "ready":
+        with pytest.raises(UserKVGraphReplayRejected):
+            hooks.decode_logits(owner)
+        graph.replay.assert_not_called()
+        graph.capture.assert_not_called()
+    else:
+        assert hooks.decode_logits(owner) is graph.replay.return_value
+        graph.capture.assert_not_called()
+        graph.select.assert_not_called()
+    owner._forward.assert_not_called()
+
+
+def test_cuda_user_kv_default_off_and_unmanaged_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.v1.worker import gr_context
+    from vllm_gr.v1.worker.cuda.v2 import gpu_beam_stage_runner_v2 as hooks_module
+
+    assert GRConfig().user_kv.enabled is False
+
+    stage = _stage(cached_tokens=None, managed=False)
+    scheduler_output = SimpleNamespace(
+        gr_stage_metadata={"req": stage},
+        num_scheduled_tokens={"req": 19},
+    )
+    req_states = SimpleNamespace(
+        req_id_to_index={"req": 0},
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        prompt_len=SimpleNamespace(np=np.array([19], dtype=np.int32)),
+    )
+    manager = object.__new__(GRPrefillCudaGraphManager)
+    manager.runner = SimpleNamespace(req_states=req_states)
+    manager.plan = PrefillCapturePlan(
+        buckets=(32,),
+        full=True,
+        piecewise=True,
+        batch_sizes=(1,),
+        max_model_len=256,
+    )
+    manager._require_fresh = False
+    manager._prefill_scope = None
+    manager._capture_finished = True
+    manager.max_num_reqs = 1
+    pw_desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 32, None)
+    manager._successful = {pw_desc}
+    manager.graphs = {}
+    manager.dispatch_counts = {"FULL": 0, "PIECEWISE": 0, "NONE": 0}
+
+    with manager.prefill_scope(scheduler_output):
+        desc = manager.dispatch(num_reqs=1, num_tokens=19, uniform_token_count=None)
+    assert desc == pw_desc
+    assert manager.dispatch_counts["PIECEWISE"] == 1
+
+    runtime = SimpleNamespace(
+        capture_failed=False,
+        startup_failures={1: "failed"},
+        runtime_failures={},
+        graphs_discarded=False,
+    )
+    worker = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        _gr_v2_runtime=runtime,
+    )
+    hooks = CudaStageHooksV2(worker)
+    monkeypatch.setattr(hooks_module, "get_v2_runtime", lambda _: runtime)
+    monkeypatch.setattr(gr_context, "_get_gr_config", lambda _: GRConfig(beam_graph_enabled=True))
+    owner = Mock(
+        inputs=SimpleNamespace(width=8),
+        bindings=[1],
+        dynamic=None,
+        previous=SimpleNamespace(user_kv_managed=False),
+        metadata=SimpleNamespace(prefix_length_bucket=0),
+        graph=None,
+    )
+    assert hooks.decode_logits(owner) is owner._forward.return_value
+    owner._forward.assert_called_once_with()
+
+
+def test_managed_decode_binds_attention_with_prefix_policy_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_gr.v1.attention.backends.beam_attn_gpu as beam_attn_gpu
+    import vllm_gr.v1.attention.backends.cuda.metadata as cuda_meta
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
+
+    seen: dict[str, object] = {}
+
+    def fake_build_async(**kwargs: object) -> object:
+        seen.update(kwargs)
+        return SimpleNamespace(prefix_length_bucket=0)
+
+    monkeypatch.setattr(beam_attn_gpu, "GPUBeamAttentionBatch", lambda *a, **kw: object())
+    monkeypatch.setattr(cuda_meta, "build_async", fake_build_async)
+    stage = _stage(kind=GRStageKind.DECODE)
+    runner = object.__new__(GPUBeamStageRunner)
+    runner.prepared = SimpleNamespace(metadata=stage, layout=object())
+    runner.inputs = SimpleNamespace(
+        upload=lambda _p: {"positions": "pos"},
+        block_size=16,
+        max_model_len=256,
+    )
+    runner.worker = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=("l0",))]),
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda _p: 8,
+            get_num_kv_heads=lambda _p: 2,
+        ),
+        parallel_config=object(),
+    )
+    runner.gr_settings = SimpleNamespace(prefix_policy="auto", prefix_min_chain_us=150.0)
+    runner.explicit_fa_version = None
+    runner.beam = SimpleNamespace(sessions=("sess",))
+    runner.execution_mask = "mask"
+    runner.slots = "slots"
+
+    runner._bind_attention(stage)
+    assert seen["prefix_policy"] == "off"
+
+
+def test_user_kv_rejects_uniform_per_parent_beam_widths() -> None:
+    from msgspec import structs
+
+    from tests.helpers.beam_requests import make_batch_request
+    from vllm_gr.platforms.ascend.user_kv import AscendUserKVGraphPolicy
+    from vllm_gr.platforms.cuda.user_kv import CudaUserKVGraphPolicy
+    from vllm_gr.user_kv import USER_KV_EXTRA_ARG
+    from vllm_gr.v1.core.sched.beam_async_scheduler import GRAdmissionError, _prepare_gr_session
+    from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import uses_dynamic_beam
+
+    batch = make_batch_request(max_tokens=3)
+    params = structs.replace(batch.beam_params, per_parent_beam_widths=(4, 4, 4))
+    assert uses_dynamic_beam(params)
+    batch.items[0].request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: {"uid": "u"}}
+    request = structs.replace(batch, beam_params=params)
+
+    cuda_cache = Mock(graph_policy=CudaUserKVGraphPolicy((16,), 256, 4))
+    cuda_scheduler = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        vllm_config=None,
+        _gr_user_kv_cache=cuda_cache,
+    )
+    with pytest.raises(GRAdmissionError, match="per_parent_beam_widths"):
+        _prepare_gr_session(cuda_scheduler, request)
+    cuda_cache.admit.assert_not_called()
+
+    ascend_cache = Mock(graph_policy=AscendUserKVGraphPolicy({3: 3}, frozenset({4})))
+    ascend_cache.admit.side_effect = ValueError("reached_ascend_admit")
+    ascend_scheduler = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        vllm_config=None,
+        _gr_user_kv_cache=ascend_cache,
+    )
+    with pytest.raises(GRAdmissionError, match="reached_ascend_admit"):
+        _prepare_gr_session(ascend_scheduler, request)
+    ascend_cache.admit.assert_called_once()
+
+
+@pytest.mark.parametrize("capture_ok", [True, False])  # type: ignore[misc]
+def test_v2_managed_decode_rebuilds_after_dynamic_discard(
+    capture_ok: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    from vllm_gr.v1.worker import gr_context
+    from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
+    from vllm_gr.v1.worker.cuda.v2 import gpu_beam_stage_runner_v2 as hooks_module
+
+    runtime = SimpleNamespace(
+        capture_failed=False,
+        startup_failures={},
+        runtime_failures={},
+        graphs_discarded=True,
+    )
+    worker = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        device="cpu",
+        _gr_v2_runtime=runtime,
+    )
+    hooks = CudaStageHooksV2(worker)
+    graph = Mock()
+    graph.ready = False
+    graph.can_replay.side_effect = lambda: graph.ready
+
+    def fake_capture(*_a: object, **_kw: object) -> None:
+        if not capture_ok:
+            raise BeamDecodeCaptureUnsupported("unsupported")
+        graph.ready = True
+
+    graph.capture.side_effect = fake_capture
+    monkeypatch.setattr(hooks, "decode_graph", lambda *_: graph)
+    monkeypatch.setattr(hooks_module, "get_v2_runtime", lambda _: runtime)
+    monkeypatch.setattr(gr_context, "_get_gr_config", lambda _: GRConfig(beam_graph_enabled=True))
+    monkeypatch.setattr(hooks_module, "_hidden_logits", lambda _, x: x)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda _dev: None)
+    owner = Mock(
+        inputs=SimpleNamespace(width=8),
+        bindings=[1],
+        dynamic=None,
+        previous=SimpleNamespace(user_kv_managed=True),
+        metadata=SimpleNamespace(prefix_length_bucket=0),
+        graph=None,
+    )
+    if capture_ok:
+        assert hooks.decode_logits(owner) is graph.replay.return_value
+        assert hooks.decode_logits(owner) is graph.replay.return_value
+        graph.capture.assert_called_once()
+        assert graph.replay.call_count == 2
+    else:
+        with pytest.raises(UserKVGraphReplayRejected):
+            hooks.decode_logits(owner)
+        graph.capture.assert_called_once()
+        graph.replay.assert_not_called()
+        assert (1, 8) in runtime.runtime_failures
+    owner._forward.assert_not_called()
+
+
+def test_cuda_rejection_receipt_drains_following_in_flight_stage() -> None:
+    from threading import Condition
+
+    from vllm_gr.v1.beam.batch_contracts import (
+        BEAM_BATCH_PROTOCOL_VERSION,
+        BeamBatchFailure,
+        BeamBatchResult,
+    )
+    from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import AsyncGPUBeamOutput
+
+    failed_stage = _stage(kind=GRStageKind.DECODE)
+    next_stage = replace(
+        failed_stage,
+        dispatch_id=2,
+        stage_index=2,
+        decode_step=1,
+        input_device_state=GRDeviceStateRef("s", 1),
+        output_device_state=GRDeviceStateRef("s", 2),
+    )
+    terminal = BeamBatchResult(
+        BEAM_BATCH_PROTOCOL_VERSION,
+        "s",
+        None,
+        BeamBatchFailure("user_kv_replay_rejected", "missing graph", None),
+    )
+    owner = SimpleNamespace(control_drained=Condition(), control_busy=[True, True])
+    rejected = (failed_stage.dispatch_id, terminal)
+
+    out1 = AsyncGPUBeamOutput(
+        owner,
+        SimpleNamespace(entries=[SimpleNamespace(metadata=failed_stage)]),
+        0,
+        False,
+        rejected,
+    ).get_output()
+    out2 = AsyncGPUBeamOutput(
+        owner,
+        SimpleNamespace(entries=[SimpleNamespace(metadata=next_stage)]),
+        1,
+        False,
+        rejected,
+    ).get_output()
+
+    r1 = getattr(out1, GR_WORKER_RESULT_ATTR)["s"]
+    r2 = getattr(out2, GR_WORKER_RESULT_ATTR)["s"]
+    assert r1.dispatch_id == 1 and r1.finished is True and r1.terminal_result is terminal
+    assert r2.dispatch_id == 2 and r2.finished is True and r2.terminal_result is None
+    assert r1.resources_released is False and r2.resources_released is False
+    assert owner.control_busy == [False, False]
