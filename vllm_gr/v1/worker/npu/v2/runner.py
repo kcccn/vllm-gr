@@ -13,6 +13,7 @@ import torch
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
+from vllm_gr.config.execution import is_user_store_connector
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
@@ -193,6 +194,10 @@ class AscendGRModelRunner(NPUModelRunner):
         self.finish_gr_weight_update()
 
     def prepare_gr_weight_update(self) -> None:
+        if is_user_store_connector(self.vllm_config):
+            raise ValueError(
+                "UserStoreConnector requires an engine restart to change model weights"
+            )
         execution = self._gr_ascend_beam.beam_execution
         graph = self._gr_ascend_beam.graph_manager
         if execution is not None:

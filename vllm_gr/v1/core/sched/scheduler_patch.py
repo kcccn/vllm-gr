@@ -16,6 +16,7 @@ _GR_FINALIZING_IDS_ATTR = "_gr_v1_finalizing_request_ids"
 _GR_NATIVE_UPDATE_IDS_ATTR = "_gr_v1_native_update_request_ids"
 _GR_RESET_PREFIX_CACHE_PATCH_MARKER = "_vllm_gr_v1_reset_prefix_cache"
 _GR_SCHEDULE_PATCH_DEPTH_ATTR = "_vllm_gr_schedule_patch_depth"
+_GR_DEFERRED_FREE_STEPS_ATTR = "_vllm_gr_deferred_free_steps"
 
 
 def _expand_gr_abort_request_ids(scheduler, request_ids, finished_status):
@@ -78,6 +79,41 @@ def _sync_gr_sessions_after_native_finish(scheduler, finished_requests, finished
         from vllm_gr.v1.core.sched.beam_async_scheduler import _drain_resources
 
         _drain_resources(scheduler, session)
+
+
+def _has_pending_populate_save(scheduler, session) -> bool:
+    """Check whether this successful terminal result is still waiting on save I/O."""
+    from vllm_gr.v1.core.sched.beam_async_scheduler import get_user_store_scheduler
+
+    user_kv = session.user_kv
+    result = session._pending_terminal_result
+    if (
+        user_kv is None
+        or user_kv.ref.operation != "populate"
+        or result is None
+        or result.failure is not None
+    ):
+        return False
+    store = get_user_store_scheduler(scheduler)
+    return store is not None and store.has_pending_save(session.request_ids[0])
+
+
+def _abort_gr_owner_waiting_for_save(scheduler, request_ids) -> None:
+    """Cancel a held terminal result even if native has already finished its Request."""
+    from vllm_gr.v1.core.sched.beam_async_scheduler import (
+        _gr_session_ready_to_finalize,
+        finish_gr_session,
+    )
+    from vllm_gr.v1.core.sched.beam_session import GRSessionStatus
+
+    owner = getattr(scheduler, "_gr_v1_sessions", {}).get(getattr(scheduler, "_gr_owner", None))
+    if (
+        owner is not None
+        and (request_ids is None or any(req_id in request_ids for req_id in owner.request_ids))
+        and _gr_session_ready_to_finalize(owner)
+        and _has_pending_populate_save(scheduler, owner)
+    ):
+        finish_gr_session(scheduler, owner, GRSessionStatus.ABORTED)
 
 
 def _patch_scheduler_reset_prefix_cache(scheduler_cls) -> None:
@@ -198,6 +234,8 @@ def apply_scheduler_patch():
             request_ids = _expand_gr_abort_request_ids(self, request_ids, finished_status)
             result = original_finish_requests(self, request_ids, finished_status)
             _sync_gr_sessions_after_native_finish(self, result, finished_status)
+            if getattr(finished_status, "name", "") == "FINISHED_ABORTED":
+                _abort_gr_owner_waiting_for_save(self, request_ids)
             return result
 
         setattr(patched_finish_requests, "_vllm_gr_v1_finish_requests", True)
@@ -239,6 +277,7 @@ def apply_scheduler_patch():
         self.kv_cache_manager.coordinator.cache_blocks = cached_patch[1]
         from vllm_gr.v1.core.sched.beam_async_scheduler import (
             attach_gr_retirement,
+            get_user_store_scheduler,
             gr_admission,
         )
 
@@ -263,6 +302,27 @@ def apply_scheduler_patch():
                 if metadata is not None:
                     gr_stages[session_id] = metadata
             setattr(output, GR_STAGE_OUTPUT_ATTR, gr_stages)
+            if get_user_store_scheduler(self) is not None:
+                from vllm_gr.v1.distributed.kv_transfer.user_store.connector import (
+                    has_user_store_step_work,
+                )
+
+                if (
+                    gr_stages
+                    and getattr(self, "defer_block_free", False)
+                    and output.total_num_scheduled_tokens > 0
+                ):
+                    # Native EngineCore keeps the original SchedulerOutput in
+                    # its FIFO alongside the Future for each nonempty step.
+                    steps = getattr(self, _GR_DEFERRED_FREE_STEPS_ATTR, None)
+                    if steps is None:
+                        steps = {}
+                        setattr(self, _GR_DEFERRED_FREE_STEPS_ATTR, steps)
+                    steps[id(output)] = (output, self.sched_step_seq)
+                if has_user_store_step_work(output):
+                    # A retirement frame bypasses the native no-forward
+                    # connector hooks. Dispatch the transfer-only frame first.
+                    return output
             attach_gr_retirement(self, output)
             return output
         finally:
@@ -398,10 +458,11 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
     request_id = session.session_id
     target_outputs, target_output = _find_gr_output(result, request_id)
 
-    if not _gr_session_ready_to_finalize(session):
+    if not _gr_session_ready_to_finalize(session) or _has_pending_populate_save(scheduler, session):
         # Native stop detection can race ahead of a queued GR successor. Keep
-        # the request open at the frontend until the GR session has drained;
-        # the finalizer will synthesize the one authoritative terminal frame.
+        # the request open at the frontend until dispatches and the pending
+        # save receipt have drained. This also retains the owner so a save
+        # with no forward work can run before the next GR session.
         if session.status == GRSessionStatus.FINISHING and session.terminal_result_pending:
             for member_id in session.request_ids:
                 _, member_output = _find_gr_output(result, member_id)
@@ -470,6 +531,15 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
     _close_gr_session(scheduler, session)
 
 
+def _settle_rejected_gr_step(scheduler, fence: int | None) -> None:
+    # The physical Future completed even though its GR payload is unusable.
+    # Native update_from_output normally advances this fence before token work.
+    if fence is not None:
+        scheduler.processed_step_seq = fence
+        scheduler._drain_deferred_frees()
+        scheduler._drain_deferred_loads()
+
+
 def _patch_scheduler_update_from_output(scheduler_cls) -> None:
     """Consume V1 stage/retirement receipts and publish the terminal batch result."""
     if getattr(scheduler_cls.update_from_output, _SCHEDULER_UPDATE_PATCH_MARKER, False):
@@ -480,10 +550,36 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
     @wraps(_original_update)
     def patched_update_from_output(self, scheduler_output, model_runner_output, *args, **kwargs):
         from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
-        from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
+        from vllm_gr.v1.core.sched.beam_async_scheduler import (
+            consume_gr_retirement,
+            get_user_store_scheduler,
+            release_user_store_save_pins,
+        )
 
-        retired_session = consume_gr_retirement(self, scheduler_output, model_runner_output)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, {})
+        store = get_user_store_scheduler(self)
+        fence = None
+        if (
+            store is not None
+            and gr_stages
+            and getattr(self, "defer_block_free", False)
+            and scheduler_output.total_num_scheduled_tokens > 0
+        ):
+            steps = getattr(self, _GR_DEFERRED_FREE_STEPS_ATTR, {})
+            step = steps.get(id(scheduler_output))
+            if step is None or step[0] is not scheduler_output:
+                return {}  # Duplicate or unissued frame.
+            fence = step[1]
+            if fence != self.processed_step_seq + 1 or fence > self.sched_step_seq:
+                raise RuntimeError("Out-of-order GR deferred KV release fence")
+            del steps[id(scheduler_output)]
+
+        kv_output = getattr(model_runner_output, "kv_connector_output", None)
+        if store is not None and kv_output is not None:
+            # Native scheduling applies load failures before the connector
+            # callback. Sanitize stale success and error fields here.
+            model_runner_output.kv_connector_output = store.filter_output(kv_output, self.requests)
+        retired_session = consume_gr_retirement(self, scheduler_output, model_runner_output)
         sessions = getattr(self, "_gr_v1_sessions", {})
         dispatched_sessions = {
             sid: sessions[sid]
@@ -495,6 +591,7 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
         # GR dispatches never mix with ordinary requests. Stale results must
         # not reach native token accounting, even if a new owner reuses the ID.
         if gr_stages and not dispatched_sessions:
+            _settle_rejected_gr_step(self, fence)
             return {}
         completions = [
             self.update_gr_from_output(session, scheduler_output, model_runner_output)
@@ -520,6 +617,7 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
                     request = self.requests.get(request_id)
                     if request is not None:
                         request.num_in_flight_tokens -= num_tokens
+                _settle_rejected_gr_step(self, fence)
                 result = {}
             else:
                 result = _original_update(
@@ -529,6 +627,7 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
             native_update_ids.difference_update(added_update_ids)
             if not native_update_ids:
                 delattr(self, _GR_NATIVE_UPDATE_IDS_ATTR)
+            release_user_store_save_pins(self)
 
         for session in dispatched_sessions.values():
             _suppress_batch_member_outputs(result, session)
@@ -541,7 +640,17 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
         if retired_session is not None and retired_session.terminal_result_pending:
             updated_sessions.append(retired_session)
         owner = sessions.get(getattr(self, "_gr_owner", None))
-        if owner is not None and owner.terminal_result_pending and not owner.issued_stages:
+        if (
+            owner is not None
+            and owner.terminal_result_pending
+            and (
+                not owner.issued_stages
+                or (store is not None and scheduler_output.total_num_scheduled_tokens == 0)
+            )
+            and all(session is not owner for session in updated_sessions)
+        ):
+            # A save receipt in a transfer-only step has no Beam dispatch or
+            # retirement metadata to trigger the finalizer by itself.
             updated_sessions.append(owner)
         for outputs in result.values():
             for output in outputs.outputs:

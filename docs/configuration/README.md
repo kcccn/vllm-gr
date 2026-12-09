@@ -311,6 +311,65 @@ namespace, native cache salt, and user. A miss can recompute from the prompt.
 Idle histories may be evicted under cache limits or allocator pressure. A successful
 prefix-cache reset clears the directory. Busy or failed resets retain published pages.
 
+#### User-history snapshot store
+
+For single-prompt offline Beam on Ascend ModelRunner V2, enable `gr.user_kv`
+and set the native engine argument `disable_hybrid_kv_cache_manager=True`.
+Pass the following native `kv_transfer_config` to `GRLLM`.
+
+```json
+{
+  "kv_connector": "UserStoreConnector",
+  "kv_connector_module_path": "vllm_gr.v1.distributed.kv_transfer.user_store.connector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "store_backend": "local_host"
+  }
+}
+```
+
+`local_host` holds snapshots in the worker's Host DRAM with a default
+`capacity_bytes` of 1 GiB. It retains existing snapshots when a new write would
+exceed capacity. Inference can still succeed, but that save does not publish a
+snapshot. Revoking a snapshot or explicitly resetting the Connector reclaims
+capacity through worker cleanup.
+
+`mooncake_store` writes the payload to Mooncake Store and accepts a
+`config_path` or `MOONCAKE_CONFIG_PATH`. Both backends use `max_snapshot_bytes`
+(default 256 MiB) to cap the raw payload of a single snapshot. The Ascend V2
+adapter uses synchronous page copies and temporary host buffers during transfer,
+so peak host memory can exceed the raw payload size.
+
+Set `kv_lease_ttl_ms` in the Mooncake JSON to match the Master's
+`default_kv_lease_ttl`, in milliseconds (default 10000). Mooncake defers
+physical deletion when the object has a read lease. The scheduler revokes the
+snapshot immediately, and the worker retries cleanup after the lease interval.
+One backend is selected per instance. Native `kv_offloading_size` is
+incompatible with this choice because it sets the native Connector.
+
+This path stores complete history pages. A managed `reuse` request can restore
+them after a miss in the versioned local User KV directory, including when
+native APC still has pages from an evicted User KV entry.
+Restore and save I/O run in transfer-only steps with pinned pages. A successful
+`populate` waits for the outcome of its queued external save before returning.
+Publication requires both successful Beam retirement and a complete payload
+write. A failed save receipt or a skipped save leaves successful inference
+available to the caller.
+A local prefix-cache reset preserves published Store snapshots. An explicit
+Connector reset clears the external directory once transfer work has drained.
+Published history versions remain bound to their original history digests for
+the engine's lifetime, including after revocation or Connector reset. The
+scheduler retains this metadata per published version. Changing the model
+weights requires a restart, and sleep mode is unavailable with this connector.
+
+Use `GRLLM.invalidate_user_kv_snapshot(uid, history_version, cache_salt=...)`
+to revoke one version in the external Store for this engine's configured
+namespace. Use the same cache salt as the original request, or omit it if the
+request had none. The call returns whether it revoked a published snapshot.
+It also prevents pending writes for the revoked version from publishing.
+For local HBM and prefix-cache entries, use the existing local cache controls.
+
 ## Constraint table
 
 Use `gr.constraint_mode: none` for unconstrained generation. For catalog

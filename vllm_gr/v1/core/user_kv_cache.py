@@ -94,15 +94,34 @@ class UserKVCache:
             raise ValueError("user_kv history changed without a new history_version")
         return history
 
-    def plan_prefill(self, state: UserKVSessionState, prompt_length: int) -> None:
+    def plan_prefill(
+        self,
+        state: UserKVSessionState,
+        prompt_length: int,
+        *,
+        external_tokens: int = 0,
+        validate_graph: bool = True,
+    ) -> None:
+        if external_tokens and (
+            external_tokens < 0
+            or external_tokens % self.block_size
+            or external_tokens > state.ref.history_length
+            or external_tokens >= prompt_length
+        ):
+            raise ValueError("invalid external user_kv Prefill coverage")
         history = self._matching_history(state)
         source = (
-            history if state.ref.operation == "reuse" and not state.retry_cold_prefill else None
+            history
+            if not external_tokens
+            and state.ref.operation == "reuse"
+            and not state.retry_cold_prefill
+            else None
         )
         pages = min(len(source.blocks), (prompt_length - 1) // self.block_size) if source else 0
-        computed = pages * self.block_size
+        computed = external_tokens or pages * self.block_size
         query = prompt_length - computed
-        self.graph_policy.validate_prefill(query, prompt_length)
+        if validate_graph:
+            self.graph_policy.validate_prefill(query, prompt_length)
         state.epoch = self.epoch
         state.source = source if pages else None
         state.computed_tokens = computed

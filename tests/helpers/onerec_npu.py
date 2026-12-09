@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from itertools import product
 from pathlib import Path
+from time import sleep
 from typing import Any, cast
 
 import pytest
@@ -17,6 +19,24 @@ from tests.helpers.paths import TESTS_DIR
 BEAM_WIDTH = 8
 BEGIN_TOKEN = "<|sid_begin|>"
 END_TOKEN = "<|sid_end|>"
+
+
+def assert_mooncake_generation_cleanup(
+    get_generations: Callable[[], set[str]],
+    before_v1: set[str],
+    v1_generations: set[str],
+    lease_ms: int,
+) -> None:
+    remaining = get_generations()
+    v2_generations = remaining - before_v1 - v1_generations
+    assert len(v2_generations) == 1, "expected a single retained Mooncake v2 generation"
+    if not v1_generations.isdisjoint(remaining):
+        # Allow independent cleanup to finish without sending EngineCore work.
+        sleep(lease_ms / 1000 + 2)
+        remaining = get_generations()
+    assert v1_generations.isdisjoint(remaining) and v2_generations <= remaining, (
+        "Mooncake must finish deleting v1 while retaining v2"
+    )
 
 
 def prompt_tokens(tokenizer: Any, length: int) -> list[int]:

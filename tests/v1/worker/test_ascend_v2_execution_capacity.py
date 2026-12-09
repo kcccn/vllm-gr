@@ -795,6 +795,26 @@ def test_ascend_kernel_reload_keeps_ready_only_before_writing(wrote_weight: bool
     graph.capture_startup.assert_not_called()
 
 
+def test_user_store_rejects_v2_weight_update_before_graph_teardown() -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm_gr.v1.worker.npu.v2.runner import AscendGRModelRunner
+
+    runner = object.__new__(AscendGRModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_connector="UserStoreConnector")
+    )
+    graph = Mock()
+    runner._gr_ascend_beam = SimpleNamespace(beam_execution=None, graph_manager=graph)
+    runner._gr_ready = True
+
+    with pytest.raises(ValueError, match="requires an engine restart"):
+        runner.reload_weights()
+    with pytest.raises(ValueError, match="requires an engine restart"):
+        runner.prepare_gr_weight_update()
+    graph.close.assert_not_called()
+    assert runner._gr_ready
+
+
 def test_ascend_projection_keeps_model_compute_logits_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

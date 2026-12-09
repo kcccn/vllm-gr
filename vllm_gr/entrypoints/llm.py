@@ -219,6 +219,24 @@ class GRLLM(LLM):
 
         return BeamSearchClient(self)
 
+    def invalidate_user_kv_snapshot(
+        self, uid: str, history_version: str, *, cache_salt: str | None = None
+    ) -> bool:
+        """Revoke one external snapshot in this engine's user KV namespace.
+
+        Return whether a published snapshot was revoked. An invalidation also
+        fences writes already queued for that version. Local HBM residency and
+        already adopted restores keep their existing lifetimes.
+        """
+        core: Any = self.llm_engine.engine_core
+        if hasattr(core, "engine_core"):
+            return cast(
+                bool, core.engine_core.invalidate_user_kv_snapshot(uid, history_version, cache_salt)
+            )
+        return cast(
+            bool, core.call_utility("invalidate_user_kv_snapshot", uid, history_version, cache_salt)
+        )
+
     def shutdown(self) -> None:
         if self._shutdown_complete:
             return

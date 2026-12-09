@@ -130,6 +130,8 @@ platform. Device names do not select capabilities or default to CUDA.
 
 For opt-in User KV, EngineArgs validates platform support, graph mode, and
 rank count before starting Workers.
+For `UserStoreConnector`, it also rejects generic `kv_offloading_size`
+before native configuration can select a different Connector.
 
 Risk: `high`; process roles: `main`, `api_server`
 
@@ -179,7 +181,8 @@ Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot
 Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
 
 With `gr.user_kv.enabled`, the constructor also checks static requirements
-before native startup, including for direct EngineCore callers. After Worker
+before native startup, including for direct EngineCore callers. Explicit
+`UserStoreConnector` selection uses the same gate. After Worker
 readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
 binds the directory with the Ascend V2 policy for exact TND Prefill and xllm
 Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
@@ -194,6 +197,9 @@ retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
 The native pause methods reject a cache clear while keeping an active GR
 session before changing the pause state.
+The offline UserStore invalidation utility runs on the EngineCore thread.
+It revokes one external version in the configured namespace and fences older
+publishes for that version.
 
 Worker readiness records the Backend/Impl classes constructed by native Attention
 and each Impl's resolved decode mode. The runner validates these pairs without
@@ -222,6 +228,22 @@ Risk: `critical`; process roles: `engine_core`
 Scheduling attaches Beam stage and retirement metadata to native scheduler
 outputs. Logical token accounting and outstanding worker receipts must agree
 before the next owner can be admitted.
+Transfer-only UserStoreConnector steps run before retirement control frames.
+Unbound restore candidates are dropped if Prefill admission cannot use them.
+When native scheduling has already allocated pages and deferred binding, the
+owner and the candidate wait for the native fence.
+The GR output wrapper filters stale transfer receipts before the native
+Scheduler consumes completion and failure signals. While UserStoreConnector
+is active, the wrapper settles the native step fence for a nonempty step
+whose GR result is rejected once the original scheduled frame has completed.
+This drains deferred frees and loads independently of sampled token acceptance.
+The terminal owner of a successful populate waits for its pending external
+save receipt. A transfer-only completion can finalize that owner after the
+native Scheduler consumes the receipt, including when the last Beam output
+already released Worker resources.
+An acknowledged snapshot write waiting for Beam retirement does not
+keep the transfer loop active. Mooncake discard operations remain pending
+until their matching receipt and have bounded retries.
 
 ### GR-PATCH-015 — Sliced Vocabulary Projection
 
@@ -293,6 +315,8 @@ padding pages and checks the padded KV length against the capture capacity.
 The contiguous Beam prefix policy accepts the exact `AscendBeamAttentionImpl`
 class. Other implementations and subclasses retain native allocation policy.
 This guard follows the Ascend backend selected through the native platform seam.
+The opt-in UserStoreConnector validates the registered V2 views and limits
+transfers to scheduler-owned pages, excluding private graph padding pages.
 
 ### GR-PATCH-023 — Ascend Allocator Cleanup Compatibility
 

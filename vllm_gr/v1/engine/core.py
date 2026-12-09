@@ -45,6 +45,24 @@ def is_gr_session_retired(self: Any, session_id: str) -> bool:
     return session_id not in getattr(self.scheduler, "_gr_v1_sessions", {})
 
 
+def invalidate_user_kv_snapshot(
+    self: Any, uid: str, history_version: str, cache_salt: str | None = None
+) -> bool:
+    """Revoke an external version on the same Core thread that adopts it."""
+    from vllm_gr.v1.core.sched.beam_async_scheduler import get_user_store_scheduler
+    from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
+    from vllm_gr.v1.distributed.kv_transfer.user_store.protocol import (
+        SnapshotVersionKey,
+    )
+
+    cache = get_user_kv_cache(self.scheduler)
+    store = get_user_store_scheduler(self.scheduler)
+    if cache is None or store is None:
+        raise ValueError("External user KV invalidation requires UserStoreConnector")
+    key = SnapshotVersionKey(cache.namespace, cache_salt, uid, history_version)
+    return bool(store.invalidate_snapshot(key))
+
+
 def send_gr_rejection(
     engine: Any, engine_request: Any, message: str, *, error: RequestError | None = None
 ) -> None:

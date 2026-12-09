@@ -21,7 +21,7 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import patch
@@ -35,6 +35,9 @@ from tests.helpers.onerec_npu import BEAM_WIDTH as _BEAM_WIDTH
 from tests.helpers.onerec_npu import BEGIN_TOKEN as _BEGIN_TOKEN
 from tests.helpers.onerec_npu import END_TOKEN as _END_TOKEN
 from tests.helpers.onerec_npu import assert_batch_equal as _assert_batch_equal
+from tests.helpers.onerec_npu import (
+    assert_mooncake_generation_cleanup,
+)
 from tests.helpers.onerec_npu import assert_public_outputs as _assert_public_outputs
 from tests.helpers.onerec_npu import (
     build_constraint_artifact as _build_constraint_artifact,
@@ -45,12 +48,17 @@ from vllm_gr.user_kv import UserKVRef, history_token_digest
 
 if TYPE_CHECKING:
     from vllm_gr.sampling_params import BeamSearchParams
+    from vllm_gr.v1.distributed.kv_transfer.user_store.protocol import (
+        SnapshotLoadPlan,
+        SnapshotReceipt,
+    )
 
 require_npu(allow_module_level=True)
 
 pytestmark = pytest.mark.npu_test
 
 _GRAPH_TEST_WORKER = "tests.e2e.test_onerec_public_api_npu.OneRecNPUGraphTestWorkerExtension"
+_StoreRestore = tuple[str, str, tuple[int, ...]]
 
 
 def _padded_prefill_requested(env: Mapping[str, str]) -> bool:
@@ -202,6 +210,7 @@ class OneRecNPUGraphTestWorkerExtension:
     """Observe runner metadata and graph buffer addresses, not model operators."""
 
     _onerec_trace: NPUV2BeamTrace | None = None
+    _onerec_store_trace: tuple[Callable[[], None], list[_StoreRestore]] | None = None
 
     def onerec_npu_graph_context_signature(self) -> tuple[int, tuple[int, ...]]:
         return _graph_context_signature(self)
@@ -247,6 +256,59 @@ class OneRecNPUGraphTestWorkerExtension:
 
         patcher = patch.object(graph, "_replay_prefill", reject)
         patcher.start()
+
+    def onerec_user_store_trace_start(self) -> None:
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+
+        from vllm_gr.v1.distributed.kv_transfer.user_store.connector import (
+            UserStoreConnector,
+        )
+
+        if self._onerec_store_trace is not None:
+            raise RuntimeError("a UserStore restore trace is already active")
+        connector = get_kv_transfer_group()
+        assert isinstance(connector, UserStoreConnector) and connector._worker is not None
+        original = connector._worker.restore_snapshot
+        restores: list[_StoreRestore] = []
+
+        def observe(plan: SnapshotLoadPlan) -> SnapshotReceipt:
+            receipt = original(plan)
+            if receipt.success:
+                key = plan.manifest.key
+                restores.append((key.uid, key.history_version, receipt.block_ids))
+            return receipt
+
+        patcher = patch.object(connector._worker, "restore_snapshot", observe)
+        patcher.start()
+        self._onerec_store_trace = (patcher.stop, restores)
+
+    def onerec_user_store_trace_stop(self) -> list[_StoreRestore]:
+        if self._onerec_store_trace is None:
+            raise RuntimeError("no UserStore restore trace is active")
+        stop, restores = self._onerec_store_trace
+        try:
+            stop()
+        finally:
+            self._onerec_store_trace = None
+        return restores
+
+    def onerec_mooncake_generations(self) -> tuple[str, ...]:
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+
+        from vllm_gr.v1.distributed.kv_transfer.user_store.backends.mooncake_store import (
+            MooncakeSnapshotStore,
+        )
+        from vllm_gr.v1.distributed.kv_transfer.user_store.connector import (
+            UserStoreConnector,
+        )
+
+        connector = get_kv_transfer_group()
+        assert isinstance(connector, UserStoreConnector) and connector._worker is not None
+        store = connector._worker.store
+        assert isinstance(store, MooncakeSnapshotStore)
+        # Inspect ownership without touching Mooncake keys or renewing a lease.
+        with store._lock:
+            return tuple(store._objects)
 
 
 def _run_traced_case(
@@ -722,7 +784,11 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
         )
 
 
-def _run_user_kv_graph(work_dir: Path) -> None:
+def _run_user_kv_graph(
+    work_dir: Path,
+    *,
+    store_backend: Literal["disabled", "local_host", "mooncake_store"] | None = None,
+) -> None:
     from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
     from vllm_gr.entrypoints.gr import GRLLM
 
@@ -740,6 +806,17 @@ def _run_user_kv_graph(work_dir: Path) -> None:
         user_kv={"enabled": True, "namespace": "onerec-test", "max_users": 1, "max_blocks": 8},
     )
     engine_kwargs["worker_extension_cls"] = _GRAPH_TEST_WORKER
+    use_store = store_backend in ("local_host", "mooncake_store")
+    if store_backend is not None:
+        engine_kwargs["disable_hybrid_kv_cache_manager"] = True
+    if use_store:
+        engine_kwargs["kv_transfer_config"] = {
+            "kv_connector": "UserStoreConnector",
+            "kv_connector_module_path": ("vllm_gr.v1.distributed.kv_transfer.user_store.connector"),
+            "kv_role": "kv_both",
+            "kv_load_failure_policy": "recompute",
+            "kv_connector_extra_config": {"store_backend": store_backend},
+        }
     with GRLLM(
         attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=False
     ) as llm:
@@ -752,8 +829,9 @@ def _run_user_kv_graph(work_dir: Path) -> None:
             salt: str,
             uid: str | None = None,
             operation: Literal["populate", "reuse"] = "reuse",
+            version: str = "v1",
         ) -> tuple[list[Any], list[int], int]:
-            ref = UserKVRef(uid, "v1", 128, digest, operation) if uid is not None else None
+            ref = UserKVRef(uid, version, 128, digest, operation) if uid is not None else None
             llm.collective_rpc("onerec_npu_trace_start", kwargs={"trace_user_kv": True})
             try:
                 outputs = _run_case(
@@ -815,6 +893,12 @@ def _run_user_kv_graph(work_dir: Path) -> None:
         # Reuse the failed request's salt to detect any uncomputed APC pages.
         recovered, _, _ = run("cold-after-replay-rejection", warm, 0, salt=rejected_salt)
         _assert_batch_equal(cold, recovered, "native cold vs after replay rejection")
+        mooncake = store_backend == "mooncake_store"
+
+        def mooncake_generations() -> set[str]:
+            return set(llm.collective_rpc("onerec_mooncake_generations")[0])
+
+        before_v1 = mooncake_generations() if mooncake else set()
         _, seed_blocks, pages = run(
             "populate-a", seed, 0, salt=salt_a, uid="a", operation="populate"
         )
@@ -822,6 +906,109 @@ def _run_user_kv_graph(work_dir: Path) -> None:
         user_warm, warm_blocks, _ = run("user-a-warm", warm, 128, salt=salt_a, uid="a")
         assert native_blocks[:pages] == warm_blocks[:pages] == seed_blocks[:pages]
         assert set(warm_blocks[pages:]).isdisjoint(warm_blocks[:pages])
+
+        if store_backend is not None:
+            assert llm.reset_prefix_cache(), "populate retained its source pages after returning"
+            external_tokens = 128 if use_store else 0
+            expected = user_warm if use_store else cold
+            restored, _, _ = run("v1-after-reset", warm, external_tokens, salt=salt_a, uid="a")
+            _assert_batch_equal(expected, restored, f"{store_backend}: v1 after reset")
+            v1_generations = mooncake_generations() - before_v1 if mooncake else set()
+            if mooncake:
+                assert len(v1_generations) == 1, (
+                    "expected a single published Mooncake v1 generation"
+                )
+            assert llm.reset_prefix_cache()
+            missed, _, _ = run("unpublished-v2-miss", warm, 0, salt=salt_a, uid="a", version="v2")
+            _assert_batch_equal(cold, missed, f"{store_backend}: cold vs unpublished version")
+            run("populate-v2", seed, 0, salt=salt_a, uid="a", operation="populate", version="v2")
+            assert llm.reset_prefix_cache(), "populate retained its source pages after returning"
+            if use_store:
+                assert llm.invalidate_user_kv_snapshot("a", "v1", cache_salt=salt_a)
+            revoked, _, _ = run("invalidated-v1-miss", warm, 0, salt=salt_a, uid="a")
+            _assert_batch_equal(cold, revoked, f"{store_backend}: cold vs revoked v1")
+            assert llm.reset_prefix_cache()
+            preserved, _, _ = run(
+                "v2-after-reset", warm, external_tokens, salt=salt_a, uid="a", version="v2"
+            )
+            _assert_batch_equal(expected, preserved, f"{store_backend}: v2 after reset")
+            if mooncake:
+                with Path(os.environ["MOONCAKE_CONFIG_PATH"]).open(encoding="utf-8") as config_file:
+                    lease_ms = json.load(config_file).get("kv_lease_ttl_ms", 10_000)
+                assert_mooncake_generation_cleanup(
+                    mooncake_generations, before_v1, v1_generations, lease_ms
+                )
+                print("UserStoreConnector mooncake_store: physical discard PASS", flush=True)
+
+            eviction_uid = "store-eviction-a"
+            eviction_salt = "user-store-eviction-a"
+            _, stored_pages, page_count = run(
+                "store-populate-before-eviction",
+                seed,
+                0,
+                salt=eviction_salt,
+                uid=eviction_uid,
+                operation="populate",
+            )
+            run(
+                "store-evict-user-a",
+                seed,
+                0,
+                salt="user-store-eviction-b",
+                uid="store-eviction-b",
+                operation="populate",
+            )
+            # max_users=1 evicts A's managed entry. Its native APC page can
+            # still be resident until allocation pressure reuses it.
+            evicted_native, native_pages, _ = run(
+                "native-apc-after-user-eviction", warm, 128, salt=eviction_salt
+            )
+            assert native_pages[:page_count] == stored_pages[:page_count]
+            if use_store:
+                llm.collective_rpc("onerec_user_store_trace_start")
+            try:
+                evicted, restored_pages, _ = run(
+                    "managed-reuse-after-user-eviction",
+                    warm,
+                    external_tokens,
+                    salt=eviction_salt,
+                    uid=eviction_uid,
+                )
+            finally:
+                if use_store:
+                    restores = llm.collective_rpc("onerec_user_store_trace_stop")[0]
+            if use_store:
+                assert [(uid, version, tuple(pages)) for uid, version, pages in restores] == [
+                    (eviction_uid, "v1", tuple(restored_pages[:page_count]))
+                ], "UserStore did not restore the exact snapshot into the observed Prefill pages"
+            _assert_batch_equal(
+                evicted_native if use_store else cold,
+                evicted,
+                f"{store_backend}: managed reuse after user eviction",
+            )
+
+            if use_store:
+                # Probe publication at the API boundary without a trace RPC
+                # or retry between the successful populate and invalidation.
+                publish_uid = "store-published-on-return"
+                publish_salt = "user-store-published-on-return"
+                _run_case(
+                    llm,
+                    tokenizer,
+                    [seed],
+                    legal,
+                    steps=3,
+                    cache_salts=[publish_salt],
+                    user_kv_ref=UserKVRef(publish_uid, "v1", 128, digest, "populate"),
+                    reset_cache=False,
+                )
+                assert llm.invalidate_user_kv_snapshot(
+                    publish_uid, "v1", cache_salt=publish_salt
+                ), "a successful populate must return with its snapshot published"
+
+            outcome = "restore and scoped revocation" if use_store else "cold after reset"
+            print(f"UserStoreConnector {store_backend}: {outcome} PASS", flush=True)
+            return
 
         # A native warm entry already exists for this salt. User B must still miss.
         other_user, _, _ = run("wrong-user-miss", warm, 0, salt=salt_a, uid="b")
@@ -929,8 +1116,26 @@ def test_onerec_npu_user_kv_graph_b1(tmp_path: Path) -> None:
     _run_subprocess(tmp_path, mode="--user-kv")
 
 
+@pytest.mark.npu_test
+@pytest.mark.l3
+@pytest.mark.model_test
+@pytest.mark.slow
+@pytest.mark.timeout(660)
+@pytest.mark.parametrize("store_backend", ["disabled", "local_host", "mooncake_store"])
+def test_onerec_npu_user_store_graph_b1(tmp_path: Path, store_backend: str) -> None:
+    if store_backend == "mooncake_store" and not os.environ.get("MOONCAKE_CONFIG_PATH"):
+        pytest.skip("Mooncake backend requires MOONCAKE_CONFIG_PATH")
+    _run_subprocess(tmp_path, mode=f"--user-store-{store_backend}")
+
+
 if __name__ == "__main__":
-    if "--user-kv" in sys.argv[2:]:
+    if "--user-store-local_host" in sys.argv[2:]:
+        _run_user_kv_graph(Path(sys.argv[1]), store_backend="local_host")
+    elif "--user-store-mooncake_store" in sys.argv[2:]:
+        _run_user_kv_graph(Path(sys.argv[1]), store_backend="mooncake_store")
+    elif "--user-store-disabled" in sys.argv[2:]:
+        _run_user_kv_graph(Path(sys.argv[1]), store_backend="disabled")
+    elif "--user-kv" in sys.argv[2:]:
         _run_user_kv_graph(Path(sys.argv[1]))
     elif "--parity-offline" in sys.argv[2:] or "--parity-online" in sys.argv[2:]:
         _run_npu_ready_parity(Path(sys.argv[1]), online="--parity-online" in sys.argv[2:])

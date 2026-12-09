@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config.models import GRConfig
@@ -12,6 +13,39 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_gr.platforms.interface import GRPlatform
+
+
+def is_user_store_connector(config: Any) -> bool:
+    transfer = getattr(config, "kv_transfer_config", None)
+    name = (
+        transfer.get("kv_connector")
+        if isinstance(transfer, Mapping)
+        else getattr(transfer, "kv_connector", None)
+    )
+    return name == "UserStoreConnector"
+
+
+def _validate_user_store_runtime(config: Any) -> None:
+    from vllm_gr.v1.distributed.kv_transfer.user_store.connector import (
+        read_user_store_config,
+    )
+
+    transfer = config.kv_transfer_config
+    read_user_store_config(transfer)
+    if not GRConfig.from_vllm_config(config).user_kv.enabled:
+        raise ValueError("UserStoreConnector requires gr.user_kv.enabled")
+    # The supported Ascend 0.34 runtime constructs its vendor V2 runner
+    # directly. Native CUDA/MUSA runner selection flags do not control it.
+    if getattr(getattr(config, "device_config", None), "device_type", None) != "npu":
+        raise ValueError("UserStoreConnector requires Ascend ModelRunner V2")
+    if getattr(transfer, "kv_connector_module_path", None) != (
+        "vllm_gr.v1.distributed.kv_transfer.user_store.connector"
+    ):
+        raise ValueError("UserStoreConnector requires its vLLM-GR connector module path")
+    if not getattr(config.scheduler_config, "disable_hybrid_kv_cache_manager", False):
+        raise ValueError("UserStoreConnector requires disable_hybrid_kv_cache_manager=True")
+    if getattr(getattr(config, "model_config", None), "enable_sleep_mode", False):
+        raise ValueError("UserStoreConnector does not support sleep mode")
 
 
 def require_beam_config(config: object) -> None:
@@ -51,9 +85,13 @@ def validate_gr_execution_runtime(config: Any) -> None:
             raise ValueError("Asynchronous scheduling requires TP/PP/DP/DCP/PCP=1")
     if getattr(parallel, "use_ubatching", False):
         raise ValueError("Asynchronous scheduling does not support microbatching")
-    for name in ("speculative_config", "lora_config", "kv_transfer_config", "ec_transfer_config"):
+    for name in ("speculative_config", "lora_config", "ec_transfer_config"):
         if getattr(config, name, None) is not None:
             raise ValueError(f"Asynchronous scheduling does not support {name}")
+    if getattr(config, "kv_transfer_config", None) is not None:
+        if not is_user_store_connector(config):
+            raise ValueError("Asynchronous scheduling does not support kv_transfer_config")
+        _validate_user_store_runtime(config)
     model = getattr(config, "model_config", None)
     if any(
         getattr(model, name, False)

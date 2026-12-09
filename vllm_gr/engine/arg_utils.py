@@ -142,6 +142,11 @@ def create_engine_config(self, usage_context=None, headless=False):
     )
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
+    if getattr(native_args, "kv_offloading_size", None) is not None:
+        from vllm_gr.config.execution import is_user_store_connector
+
+        if is_user_store_connector(native_args):
+            raise ValueError("UserStoreConnector cannot be combined with kv_offloading_size")
     config = origin_create_engine_config(native_args, usage_context, headless)
     worker_decision = _beam_worker_decision_default(
         service,
