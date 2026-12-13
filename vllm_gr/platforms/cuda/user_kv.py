@@ -55,6 +55,13 @@ def validate_cuda_user_kv_startup(config: VllmConfig) -> None:
         raise ValueError("gr.user_kv requires dense_prefill=off")
 
 
+def validate_cuda_user_store_startup(config: VllmConfig) -> None:
+    if getattr(getattr(config, "device_config", None), "device_type", None) != "cuda":
+        raise ValueError("UserStoreConnector requires CUDA ModelRunner V2")
+    if getattr(config, "weight_transfer_config", None) is not None:
+        raise ValueError("UserStoreConnector does not support weight_transfer_config")
+
+
 def load_cuda_user_kv_graph_policy(executor: Executor) -> CudaUserKVGraphPolicy:
     reports: list[Any] = executor.collective_rpc("get_gr_beam_graph_runtime_stats")
     if not isinstance(reports, (list, tuple)) or len(reports) != 1:

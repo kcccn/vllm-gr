@@ -252,9 +252,12 @@ class CudaStageHooksV2(CudaStageHooks):
             raise RuntimeError(
                 "native GR Prefill must publish hidden states through execute_model_state"
             )
-        # GR consumes this forward instead of the native sampler. Release the
-        # pending native state so a later sampler cannot consume stale logits.
+        # GR consumes this forward instead of the native sampler. Finalize any
+        # step-scoped KV connector state and release pending native logits.
         worker.execute_model_state = None
+        kv_connector = getattr(worker, "kv_connector", None)
+        if kv_connector is not None:
+            kv_connector.post_forward(getattr(state, "finished_req_ids", set()))
         # Same contract as the native V2 sampler
         # (``GPUModelRunner.sample``: ``hidden_states[input_batch.logits_indices]``,
         # unconditional).  A Host-side bounds check on ``logits_indices`` would

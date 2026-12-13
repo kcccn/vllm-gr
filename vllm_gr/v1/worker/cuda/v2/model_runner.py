@@ -74,3 +74,12 @@ class CudaGRModelRunnerV2(GPUModelRunner):
         return resources.capture_multibatch_forward(
             self, allow_eager_fallback=allow_eager_fallback, profile_only=profile_only
         )
+
+    def reload_weights(self, *args, **kwargs) -> None:
+        from vllm_gr.config.execution import is_user_store_connector
+
+        if is_user_store_connector(self.vllm_config):
+            raise ValueError(
+                "UserStoreConnector requires an engine restart to change model weights"
+            )
+        super().reload_weights(*args, **kwargs)

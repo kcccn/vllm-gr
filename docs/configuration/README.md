@@ -313,9 +313,10 @@ prefix-cache reset clears the directory. Busy or failed resets retain published 
 
 #### User-history snapshot store
 
-For single-prompt offline Beam on Ascend ModelRunner V2, enable `gr.user_kv`
-and set the native engine argument `disable_hybrid_kv_cache_manager=True`.
-Pass the following native `kv_transfer_config` to `GRLLM`.
+For single-prompt offline Beam on Ascend or CUDA ModelRunner V2, enable
+`gr.user_kv` and set the native engine argument
+`disable_hybrid_kv_cache_manager=True`. Pass the following native
+`kv_transfer_config` to `GRLLM`.
 
 ```json
 {
@@ -337,9 +338,9 @@ capacity through worker cleanup.
 
 `mooncake_store` writes the payload to Mooncake Store and accepts a
 `config_path` or `MOONCAKE_CONFIG_PATH`. Both backends use `max_snapshot_bytes`
-(default 256 MiB) to cap the raw payload of a single snapshot. The Ascend V2
-adapter uses synchronous page copies and temporary host buffers during transfer,
-so peak host memory can exceed the raw payload size.
+(default 256 MiB) to cap the raw payload of a single snapshot. The Ascend and
+CUDA V2 adapters use synchronous page copies and temporary host buffers during
+transfer, so peak host memory can exceed the raw payload size.
 
 Set `kv_lease_ttl_ms` in the Mooncake JSON to match the Master's
 `default_kv_lease_ttl`, in milliseconds (default 10000). Mooncake defers

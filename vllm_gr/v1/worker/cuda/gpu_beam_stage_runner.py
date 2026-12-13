@@ -1355,12 +1355,17 @@ def get_stage_runner(
         raise ValueError(
             "constraint backend capacity is smaller than requested Beam or candidate widths"
         )
+    from vllm_gr.config.execution import is_user_store_connector
+
     if (
         worker.model_config.is_encoder_decoder
         or worker.model_config.is_hybrid
         or worker.supports_mm_inputs
         or getattr(worker, "lora_config", None) is not None
-        or getattr(worker.vllm_config, "kv_transfer_config", None) is not None
+        or (
+            getattr(worker.vllm_config, "kv_transfer_config", None) is not None
+            and not is_user_store_connector(worker.vllm_config)
+        )
     ):
         raise ValueError("persistent GR requires a text decoder without LoRA or KV transfer")
     if len(worker.kv_cache_config.kv_cache_groups) != 1:

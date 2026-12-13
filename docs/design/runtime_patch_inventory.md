@@ -184,8 +184,9 @@ With `gr.user_kv.enabled`, the constructor also checks static requirements
 before native startup, including for direct EngineCore callers. Explicit
 `UserStoreConnector` selection uses the same gate. After Worker
 readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
-binds the directory with the Ascend V2 policy for exact TND Prefill and xllm
-Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
+binds the directory with the platform's live B=1 graph policy (Ascend V2 exact
+TND Prefill and xllm Beam Decode FULL captures, or CUDA V2 Prefill FULL and
+Beam Decode captures). The policy reads bounds and shapes from live
 graphs. A shape or binding miss for a managed request produces a terminal
 failure receipt with zero sampled tokens. Already issued stages drain before
 Worker retirement releases the session.

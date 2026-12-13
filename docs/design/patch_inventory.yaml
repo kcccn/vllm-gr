@@ -159,8 +159,9 @@ patches:
     dispatch or Trie-capacity initialization. The constructor checks opt-in User KV and UserStoreConnector
     settings before native startup.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
-    resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
-    B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
+    resolved decode modes without an execution binding. After readiness and native KV validation, it binds B=1
+    history with the platform's live V2 Prefill and Beam Decode graph policy (Ascend TND/xllm FULL or CUDA V2
+    Prefill FULL and Beam Decode captures).
     Hot-update utilities remain independent of the optional management listener.
     Native pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
     The offline UserStore invalidation utility revokes one external version on the Core thread.
@@ -174,6 +175,9 @@ patches:
   - tests/v1/worker/test_ascend_v2_prefill.py
   - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
   - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_store_graph_b1
+  - tests/e2e/test_user_kv_cuda.py::test_cuda_v2_user_history
+  - tests/e2e/test_user_store_gpu.py::test_cuda_v2_user_store
+  - tests/v1/worker/test_user_store_transfer_gpu.py
   - tests/contract/test_user_store_invalidation_api.py
   - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_user_store_rejects_v2_weight_update_before_graph_teardown
   - tests/constraints/test_multi_catalog_routing_npu.py
@@ -220,6 +224,7 @@ patches:
   - tests/contract/test_user_store_fence.py
   - tests/contract/test_user_store_background.py
   - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_store_graph_b1
+  - tests/e2e/test_user_store_gpu.py::test_cuda_v2_user_store
   process_roles:
   - engine_core
   target: Scheduler.schedule, Scheduler.update_from_output and Scheduler.reset_prefix_cache in vllm.v1.core.sched.scheduler,

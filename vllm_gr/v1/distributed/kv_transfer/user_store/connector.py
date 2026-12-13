@@ -115,14 +115,12 @@ class UserStoreConnector(KVConnectorBase_V1):
         if role == KVConnectorRole.SCHEDULER:
             self.user_store_scheduler = UserStoreScheduler()
         else:
+            from vllm_gr.platforms import get_current_gr_platform
             from vllm_gr.v1.distributed.kv_transfer.user_store.worker import (
                 UserStoreWorker,
             )
-            from vllm_gr.v1.worker.npu.user_store_transfer import (
-                AscendUserStoreTransfer,
-            )
 
-            transfer = AscendUserStoreTransfer(kv_cache_config)
+            transfer = get_current_gr_platform().create_user_store_transfer(kv_cache_config)
             store: SnapshotStore
             if config.store_backend == "local_host":
                 from vllm_gr.v1.distributed.kv_transfer.user_store.backends.local_host import (

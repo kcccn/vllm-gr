@@ -38,6 +38,11 @@ def validate_ascend_user_kv_startup(config: VllmConfig) -> None:
         raise ValueError("gr.user_kv requires a single Ascend rank (world_size=1)")
 
 
+def validate_ascend_user_store_startup(config: VllmConfig) -> None:
+    if getattr(getattr(config, "device_config", None), "device_type", None) != "npu":
+        raise ValueError("UserStoreConnector requires Ascend ModelRunner V2")
+
+
 def load_ascend_user_kv_graph_policy(executor: Executor) -> AscendUserKVGraphPolicy:
     reports = executor.collective_rpc("get_gr_beam_graph_runtime_stats")
     if not isinstance(reports, (list, tuple)) or len(reports) != 1:

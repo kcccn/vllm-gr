@@ -31,3 +31,19 @@ class CudaGRWorker(Worker):
         from .v2.model_runner import CudaGRModelRunnerV2
 
         return CudaGRModelRunnerV2(self.vllm_config, self.device)
+
+    def _reject_weight_change_for_user_store(self) -> None:
+        from vllm_gr.config.execution import is_user_store_connector
+
+        if is_user_store_connector(self.vllm_config):
+            raise ValueError(
+                "UserStoreConnector requires an engine restart to change model weights"
+            )
+
+    def _start_weight_update(self, is_draft: bool = False) -> None:
+        self._reject_weight_change_for_user_store()
+        super()._start_weight_update(is_draft=is_draft)
+
+    def reset_weights(self) -> None:
+        self._reject_weight_change_for_user_store()
+        super().reset_weights()

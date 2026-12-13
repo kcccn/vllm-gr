@@ -14,8 +14,10 @@ from ..interface import GRPlatform
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.executor.abstract import Executor
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
+    from vllm_gr.v1.distributed.kv_transfer.user_store.worker import UserStoreTransfer
     from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
 
 
@@ -117,3 +119,13 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         from .user_kv import load_ascend_user_kv_graph_policy
 
         return load_ascend_user_kv_graph_policy(executor)
+
+    def validate_user_store_startup(self, config: VllmConfig) -> None:
+        from .user_kv import validate_ascend_user_store_startup
+
+        validate_ascend_user_store_startup(config)
+
+    def create_user_store_transfer(self, kv_cache_config: KVCacheConfig) -> UserStoreTransfer:
+        from vllm_gr.v1.worker.npu.user_store_transfer import AscendUserStoreTransfer
+
+        return AscendUserStoreTransfer(kv_cache_config)

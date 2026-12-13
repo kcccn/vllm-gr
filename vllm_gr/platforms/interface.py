@@ -13,10 +13,12 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
     from vllm.v1.executor.abstract import Executor
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
+    from vllm_gr.v1.distributed.kv_transfer.user_store.worker import UserStoreTransfer
 
 
 def _building_gr_attention_engine() -> bool:
@@ -170,6 +172,14 @@ class GRPlatform(Platform):
     def get_user_kv_graph_policy(self, executor: Executor) -> UserKVGraphPolicy:
         """Read the graph policy after Worker startup and native KV validation."""
         raise NotImplementedError(f"{self.backend_id} has no User KV graph policy")
+
+    def validate_user_store_startup(self, config: VllmConfig) -> None:
+        """Validate opt-in UserStoreConnector settings before starting Workers."""
+        raise ValueError("UserStoreConnector is not supported on this platform")
+
+    def create_user_store_transfer(self, kv_cache_config: KVCacheConfig) -> UserStoreTransfer:
+        """Build a worker-owned KV page transfer adapter for UserStoreConnector."""
+        raise NotImplementedError(f"{self.backend_id} has no UserStore transfer adapter")
 
 
 class UnspecifiedGRPlatform(GRPlatform):
