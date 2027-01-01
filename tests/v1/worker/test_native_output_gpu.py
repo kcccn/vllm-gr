@@ -53,6 +53,7 @@ def sample_owner(monkeypatch: pytest.MonkeyPatch) -> Any:
         hooks=CudaStageHooksV2(worker),
         execution_error=None,
         pending=(execution, 0),
+        _rejected_stage=None,
         cancelled=True,
         hidden=None,
         logits=None,

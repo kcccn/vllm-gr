@@ -155,7 +155,7 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
         execution: BeamDispatchExecution,
         slot: int,
         terminal_payload: bool,
-        rejected: tuple[int, BeamBatchResult] | None = None,
+        rejected: tuple[int, str] | None = None,
     ):
         self.owner = owner
         self.execution = execution
@@ -181,7 +181,17 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                     if len(self.execution.entries) != 1:
                         raise RuntimeError("user_kv rejection requires a single-entry dispatch")
                     m = self.execution.entries[0].metadata
-                    failed_dispatch, terminal = self.rejected
+                    failed_dispatch, reason = self.rejected
+                    terminal = None
+                    # An earlier in-flight receipt gets first claim on the terminal result.
+                    if m.dispatch_id == failed_dispatch:
+                        failure = BeamBatchResult(
+                            BEAM_BATCH_PROTOCOL_VERSION,
+                            m.session_id,
+                            None,
+                            BeamBatchFailure("user_kv_replay_rejected", reason, None),
+                        )
+                        terminal = self.owner.final_output.failure(self.owner, failure)
                     out = GRModelRunnerOutput.logical(m.request_ids, rejected=True)
                     receipt = GRWorkerResult(
                         m.session_id,
@@ -190,7 +200,7 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                         0,
                         m.output_device_state,
                         True,
-                        terminal if m.dispatch_id == failed_dispatch else None,
+                        terminal,
                         owner_generation=m.owner_generation,
                     )
                     setattr(out, GR_WORKER_RESULT_ATTR, {m.session_id: receipt})
@@ -589,7 +599,7 @@ class GPUBeamStageRunner:
         self.cancelled = False
         self.terminal_release_requested = False
         self.terminal_cleanup_pending = False
-        self._rejected_stage: tuple[int, BeamBatchResult] | None = None
+        self._rejected_stage: tuple[int, str] | None = None
         self.execution_error: Exception | None = None
         self.dynamic: Any = None
         self.unconstrained_topk_scratch: UnconstrainedTopKScratch | None = None
@@ -1055,16 +1065,7 @@ class GPUBeamStageRunner:
             except UserKVGraphReplayRejected as error:
                 if m.user_kv_plan is None:
                     raise
-                failure = BeamBatchResult(
-                    BEAM_BATCH_PROTOCOL_VERSION,
-                    m.session_id,
-                    None,
-                    BeamBatchFailure("user_kv_replay_rejected", str(error), None),
-                )
-                self._rejected_stage = (
-                    m.dispatch_id,
-                    self.final_output.failure(self, failure),
-                )
+                self._rejected_stage = (m.dispatch_id, str(error))
                 self.cancelled = True
                 return None
         return None

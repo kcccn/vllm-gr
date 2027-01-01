@@ -3,6 +3,7 @@
 """CUDA ModelRunner V2 user-history graph admission and Worker replay contracts."""
 
 from dataclasses import replace
+from threading import Condition, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -527,14 +528,71 @@ def test_v2_managed_decode_rebuilds_after_dynamic_discard(
     owner._forward.assert_not_called()
 
 
-def test_cuda_rejection_receipt_drains_following_in_flight_stage() -> None:
-    from threading import Condition
+@pytest.fixture  # type: ignore[misc]
+def receipt_owner() -> Mock:
+    from vllm_gr.v1.worker.cuda.beam_final_output import GPUBeamFinalOutput
 
-    from vllm_gr.v1.beam.batch_contracts import (
-        BEAM_BATCH_PROTOCOL_VERSION,
-        BeamBatchFailure,
-        BeamBatchResult,
+    # Exercise the real single-delivery guard without allocating CUDA buffers.
+    final = GPUBeamFinalOutput.__new__(GPUBeamFinalOutput)
+    final._lock = Lock()
+    final._delivered = final._aborted = False
+    final._done_recorded = True
+    owner = Mock(final_output=final, control_drained=Condition(), control_busy=[True, True])
+    owner.release_terminal_if_drained.return_value = False
+    return owner
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "prefill_error,reject_first",
+    [
+        pytest.param(True, False, id="prefill_error_before_rejection"),
+        pytest.param(True, True, id="prefill_error_after_rejection"),
+        pytest.param(False, True, id="prefill_success"),
+    ],
+)
+def test_cuda_rejection_respects_receipt_order(
+    receipt_owner: Mock, prefill_error: bool, reject_first: bool
+) -> None:
+    from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
+        AsyncGPUBeamOutput,
+        GPUBeamStageRunner,
     )
+
+    binding = SimpleNamespace(native_request_id="req", item_index=0)
+    prefill = SimpleNamespace(entries=[SimpleNamespace(metadata=_stage(), binding=binding)])
+    decode = SimpleNamespace(entries=[SimpleNamespace(metadata=_stage(kind=GRStageKind.DECODE))])
+    owner = receipt_owner
+    owner.configure_mock(
+        previous=_stage(),
+        bindings=[binding],
+        pending=(decode, 1),
+        execution_error=None,
+        cancelled=False,
+        _rejected_stage=None,
+        copy_done=[Mock()],
+        host_control=np.array([[[0, 1, 1] if prefill_error else [1, 0, 0]]]),
+    )
+    owner.admit.return_value = decode
+    owner.hooks.decode_logits.side_effect = UserKVGraphReplayRejected("missing graph")
+    first = AsyncGPUBeamOutput(owner, prefill, 0, False)
+    if not reject_first:
+        first.get_output()
+    GPUBeamStageRunner.execute(owner, Mock(), Mock())
+    second = GPUBeamStageRunner.sample(owner)
+    assert owner.cancelled
+    r1, r2 = [getattr(out.get_output(), GR_WORKER_RESULT_ATTR)["s"] for out in (first, second)]
+    if prefill_error:
+        assert r1.terminal_result is not None
+        assert r1.terminal_result.failure.code == "beam_device_error"
+        assert r2.terminal_result is None
+    else:
+        assert not r1.finished and r1.terminal_result is None
+        assert r2.terminal_result.failure.code == "user_kv_replay_rejected"
+    assert owner.control_busy == [False, False]
+
+
+def test_cuda_rejection_receipt_drains_following_in_flight_stage(receipt_owner: Mock) -> None:
     from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import AsyncGPUBeamOutput
     from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
@@ -548,14 +606,8 @@ def test_cuda_rejection_receipt_drains_following_in_flight_stage() -> None:
         input_device_state=GRDeviceStateRef("s", 1),
         output_device_state=GRDeviceStateRef("s", 2),
     )
-    terminal = BeamBatchResult(
-        BEAM_BATCH_PROTOCOL_VERSION,
-        "s",
-        None,
-        BeamBatchFailure("user_kv_replay_rejected", "missing graph", None),
-    )
-    owner = SimpleNamespace(control_drained=Condition(), control_busy=[True, True])
-    rejected = (failed_stage.dispatch_id, terminal)
+    owner = receipt_owner
+    rejected = (failed_stage.dispatch_id, "missing graph")
 
     out1 = AsyncGPUBeamOutput(
         owner,
@@ -578,7 +630,9 @@ def test_cuda_rejection_receipt_drains_following_in_flight_stage() -> None:
         assert out.sampled_token_ids == [[]]
     r1 = getattr(out1, GR_WORKER_RESULT_ATTR)["s"]
     r2 = getattr(out2, GR_WORKER_RESULT_ATTR)["s"]
-    assert r1.dispatch_id == 1 and r1.finished is True and r1.terminal_result is terminal
+    assert r1.dispatch_id == 1 and r1.finished is True
+    assert r1.terminal_result.failure.code == "user_kv_replay_rejected"
+    assert r1.terminal_result.failure.message == "missing graph"
     assert r2.dispatch_id == 2 and r2.finished is True and r2.terminal_result is None
     assert r1.resources_released is False and r2.resources_released is False
     assert owner.control_busy == [False, False]

@@ -1874,9 +1874,15 @@ def test_user_kv_decode_rejection_releases_staged_history(cuda_receipt: bool) ->
 
         from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import AsyncGPUBeamOutput
 
-        owner = SimpleNamespace(control_drained=Condition(), control_busy=[True])
+        owner = SimpleNamespace(
+            control_drained=Condition(),
+            control_busy=[True],
+            final_output=SimpleNamespace(failure=lambda owner, result: result),
+        )
         execution = SimpleNamespace(entries=[SimpleNamespace(metadata=sent_decode)])
-        output = AsyncGPUBeamOutput(owner, execution, 0, False, (sent_decode.dispatch_id, terminal))
+        output = AsyncGPUBeamOutput(
+            owner, execution, 0, False, (sent_decode.dispatch_id, "live Decode graph unavailable")
+        )
         worker_output = output.get_output()
         assert output.get_output() is worker_output and owner.control_busy == [False]
     else:
