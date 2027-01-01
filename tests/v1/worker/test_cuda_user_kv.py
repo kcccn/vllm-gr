@@ -469,7 +469,7 @@ def test_user_kv_uniform_beam_routing(schedule: str, dynamic: bool) -> None:
 
 
 @pytest.mark.parametrize("capture_ok", [True, False])  # type: ignore[misc]
-def test_v2_managed_decode_rebuilds_after_dynamic_discard(
+def test_v2_managed_decode_rebuilds_after_forced_discard(
     capture_ok: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import torch
@@ -537,7 +537,7 @@ def test_v2_managed_decode_rebuilds_after_dynamic_discard(
 
 
 @pytest.fixture  # type: ignore[misc]
-def receipt_owner() -> Mock:
+def receipt_owner(monkeypatch: pytest.MonkeyPatch) -> Mock:
     from vllm_gr.v1.worker.cuda.beam_final_output import GPUBeamFinalOutput
 
     # Exercise the real single-delivery guard without allocating CUDA buffers.
@@ -545,6 +545,7 @@ def receipt_owner() -> Mock:
     final._lock = Lock()
     final._delivered = final._aborted = False
     final._done_recorded = True
+    monkeypatch.setattr("torch.cuda.current_stream", Mock())
     owner = Mock(final_output=final, control_drained=Condition(), control_busy=[True, True])
     owner.release_terminal_if_drained.return_value = False
     return owner
@@ -598,6 +599,53 @@ def test_cuda_rejection_respects_receipt_order(
         assert not r1.finished and r1.terminal_result is None
         assert r2.terminal_result.failure.code == "user_kv_replay_rejected"
     assert owner.control_busy == [False, False]
+
+
+def test_rejected_decode_fences_pending_binding_before_release(
+    receipt_owner: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
+
+    owner = receipt_owner
+    binding = SimpleNamespace(native_request_id="req")
+    decode = SimpleNamespace(entries=[SimpleNamespace(metadata=_stage(kind=GRStageKind.DECODE))])
+    owner.configure_mock(
+        previous=_stage(),
+        bindings=[binding],
+        pending=(decode, 1),
+        control_busy=[False, True],
+        control_lock=Lock(),
+        execution_error=None,
+        closed=False,
+        cancelled=False,
+        _rejected_stage=None,
+    )
+    owner.admit.return_value = decode
+    owner.hooks.decode_logits.side_effect = UserKVGraphReplayRejected("missing graph")
+    producer, consumer = Mock(), Mock()
+    monkeypatch.setattr("torch.cuda.current_stream", lambda device: producer)
+    # The previous Prefill is complete. Only a new producer event covers the binding.
+    pending: list[GRStageMetadata] = []
+    owner._bind_attention.side_effect = pending.append
+    owner.last_work.query.return_value = True
+
+    def record(stream: Mock) -> None:
+        assert stream is producer and pending
+        owner.last_work.query.return_value = False
+
+    def wait_event(event: Mock) -> None:
+        assert event is owner.last_work
+        pending.clear()
+
+    owner.last_work.record.side_effect = record
+    consumer.wait_event.side_effect = wait_event
+    GPUBeamStageRunner.execute(owner, Mock(), Mock())
+    monkeypatch.setattr("torch.cuda.current_stream", lambda device: consumer)
+    GPUBeamStageRunner.sample(owner).get_output()
+    GPUBeamStageRunner.cancel(owner, binding)
+    assert pending
+    GPUBeamStageRunner.release(owner, binding, consumer_done=Mock())
+    assert owner.closed and not pending
 
 
 def test_cuda_rejection_receipt_drains_following_in_flight_stage(receipt_owner: Mock) -> None:

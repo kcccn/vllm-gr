@@ -1066,6 +1066,8 @@ class GPUBeamStageRunner:
             except UserKVGraphReplayRejected as error:
                 if m.user_kv_plan is None:
                     raise
+                # Rejection skips sample's event, but input writes may still be pending.
+                self.last_work.record(torch.cuda.current_stream(self.beam.state.device))
                 self._rejected_stage = (m.dispatch_id, str(error))
                 self.cancelled = True
                 return None

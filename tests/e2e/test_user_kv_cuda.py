@@ -5,6 +5,7 @@
 import os
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -40,6 +41,7 @@ def test_cuda_v2_user_history(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     orig_replay = BeamDecodeGraph.replay
     pages: list[tuple[int, int, int, tuple[int, ...]]] = []
     signatures: list[Any] = []
+    replayed: list[Any] = []
     live_runner: Any = None
     reject_prefill = False
     reject_decode = False
@@ -76,6 +78,7 @@ def test_cuda_v2_user_history(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     def observe_decode(graph: Any) -> Any:
         result = orig_replay(graph)
         signatures.append(graph.signature)
+        replayed.append(graph.wrapper.concrete_cudagraph_entries[graph.descriptor].cudagraph)
         return result
 
     def inject_decode(hooks: Any, owner: Any) -> Any:
@@ -179,8 +182,15 @@ def test_cuda_v2_user_history(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
         native_warm_b = run(None, "reuse", 128, ids_b, digest_b)
         assert llm.reset_prefix_cache()
 
-        # 1. Populate and reuse for user A.
-        populated = run("a", "populate", 0)
+        # 1. Switching from unmanaged dynamic Beam must keep the startup graph for A.
+        startup_graph = replayed[-1]
+        dynamic = onerec._params(3)
+        dynamic.dynamic_beam_widths = [8, 4, 2]
+        result = llm.beam_search([{"prompt_token_ids": ids, "cache_salt": "dynamic"}], dynamic)
+        assert len(result[0].sequences) == 2
+        with patch.object(BeamDecodeGraph, "capture", side_effect=AssertionError("recapture")):
+            populated = run("a", "populate", 0)
+        assert all(graph is startup_graph for graph in replayed[-2:])
         original_a = pages[-1][3][:8]
         warm_a = run("a", "reuse", 128)
         assert len(set(original_a)) == 8 and pages[-1][3][:8] == original_a
