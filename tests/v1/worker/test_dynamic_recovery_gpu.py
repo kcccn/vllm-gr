@@ -12,8 +12,8 @@ import torch
 from tests.helpers.gr_config import worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
+from vllm_gr.platforms.cuda.beam_routing import uses_dynamic_beam
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
-from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import uses_dynamic_beam
 from vllm_gr.v1.worker.cuda.stage_capture import CaptureRefusal
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (

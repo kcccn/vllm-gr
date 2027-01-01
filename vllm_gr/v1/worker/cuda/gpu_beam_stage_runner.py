@@ -53,6 +53,7 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     unconstrained_topk_mcap_out as unconstrained_topk_out,
 )
+from vllm_gr.platforms.cuda.beam_routing import uses_dynamic_beam
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -1602,7 +1603,6 @@ def get_stage_runner(
     from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import (
         GPUDynamicBeam,
         discard_dynamic_graphs,
-        uses_dynamic_beam,
     )
 
     dynamic_requested = uses_dynamic_beam(m.beam_params)

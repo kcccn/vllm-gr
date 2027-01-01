@@ -16,14 +16,6 @@ from vllm_gr.v1.beam.dynamic_width import DynamicBeamState, prune_stage_pools
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
 
-def uses_dynamic_beam(params: Any) -> bool:
-    """Only search geometry requires dynamic state; output limits do not."""
-    widths = params.dynamic_beam_widths
-    return getattr(params, "per_parent_beam_widths", None) is not None or (
-        widths is not None and any(w != params.beam_width for w in widths)
-    )
-
-
 class GPUDynamicBeam:
     def __init__(self, owner: Any) -> None:
         self.owner = weakref.proxy(owner)

@@ -421,32 +421,40 @@ def test_managed_decode_binds_attention_with_prefix_policy_off(
     assert seen["prefix_policy"] == "off"
 
 
-def test_user_kv_rejects_uniform_per_parent_beam_widths() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "schedule,dynamic",
+    [("dynamic_beam_widths", False), ("per_parent_beam_widths", True)],
+)
+def test_user_kv_uniform_beam_routing(schedule: str, dynamic: bool) -> None:
     from msgspec import structs
 
     from tests.helpers.beam_requests import make_batch_request
+    from vllm_gr.platforms.cuda.beam_routing import uses_dynamic_beam
     from vllm_gr.platforms.cuda.user_kv import CudaUserKVGraphPolicy
     from vllm_gr.platforms.npu.gr.user_kv import AscendUserKVGraphPolicy
     from vllm_gr.user_kv import USER_KV_EXTRA_ARG
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.core.sched.beam_async_scheduler import _prepare_gr_session
-    from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import uses_dynamic_beam
 
     batch = make_batch_request(max_tokens=3)
-    params = structs.replace(batch.beam_params, per_parent_beam_widths=(4, 4, 4))
-    assert uses_dynamic_beam(params)
+    params = structs.replace(batch.beam_params, **{schedule: (4, 4, 4)})
+    assert uses_dynamic_beam(params) is dynamic
     batch.items[0].request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: {"uid": "u"}}
     request = structs.replace(batch, beam_params=params)
 
     cuda_cache = Mock(graph_policy=CudaUserKVGraphPolicy((16,), 256, 4))
     cuda_scheduler = SimpleNamespace(
-        scheduler_config=SimpleNamespace(async_scheduling=True),
+        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=256),
         vllm_config=None,
         _gr_user_kv_cache=cuda_cache,
     )
-    with pytest.raises(GRAdmissionError, match="per_parent_beam_widths"):
-        _prepare_gr_session(cuda_scheduler, request)
-    cuda_cache.admit.assert_not_called()
+    if dynamic:
+        with pytest.raises(GRAdmissionError, match="per_parent_beam_widths"):
+            _prepare_gr_session(cuda_scheduler, request)
+        cuda_cache.admit.assert_not_called()
+    else:
+        session = _prepare_gr_session(cuda_scheduler, request)
+        assert session.user_kv is cuda_cache.admit.return_value
 
     ascend_cache = Mock(graph_policy=AscendUserKVGraphPolicy({3: 3}, frozenset({4})))
     ascend_cache.admit.side_effect = ValueError("reached_ascend_admit")

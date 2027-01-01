@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config import GRConfig
+from vllm_gr.platforms.cuda.beam_routing import uses_dynamic_beam
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -27,7 +28,7 @@ class CudaUserKVGraphPolicy:
             raise ValueError("user_kv requires the startup CUDA B=1 Beam width")
 
     def validate_beam_params(self, params: Any) -> None:
-        if getattr(params, "per_parent_beam_widths", None) is not None:
+        if uses_dynamic_beam(params):
             raise ValueError("CUDA user_kv does not support per_parent_beam_widths")
 
     def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None:
