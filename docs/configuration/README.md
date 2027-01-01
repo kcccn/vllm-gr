@@ -481,6 +481,21 @@ Check `user_kv_repeat_shapes` and the `repeat` counter within `replays`.
 The latter counts a subset of TND replays. Qualify the target checkpoint,
 hardware and input distribution against full Prefill before enabling it.
 
+### CUDA Prefill bucket tuning
+
+For a managed request, CUDA selects the smallest successfully captured
+`B=1` FULL Prefill bucket that fits the uncached query tokens. Choose
+`gr.prefill_token_buckets` to cover both full prompts and common suffix lengths.
+
+For example, a 143-token prompt with 128 cached tokens leaves 15 query tokens.
+With captures at `[16, 256]`, a hit uses bucket 16 and a cold request uses
+bucket 256. The default GR grid uses bucket 128 for the hit. If only bucket
+256 was captured, both requests use the same graph size.
+
+Smaller buckets can reduce padding on hits. Additional captures can increase
+startup time and device memory use. Measure latency with representative
+prompt lengths and cache hit rates.
+
 ## Constraint table
 
 Use `gr.constraint_mode: none` for unconstrained generation. For catalog

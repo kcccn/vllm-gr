@@ -26,6 +26,7 @@ from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import V2RuntimeSta
 from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
     GRPrefillCudaGraphManager,
     PrefillCapturePlan,
+    is_prefill_phase_batch_v2,
 )
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
@@ -157,19 +158,24 @@ def test_v2_report_and_bucket_selection(mode: str) -> None:
         "piecewise_only",
         "missing_bucket",
         "missing_req",
+        pytest.param((8, 19), id="live_cached_mismatch"),
+        pytest.param((0, 19), id="live_cached_zero"),
+        pytest.param((16, 20), id="live_prompt_mismatch"),
+        pytest.param((15, 18), id="live_geometry_shifted"),
     ],
 )
-def test_v2_managed_prefill_dispatch(invalid: str) -> None:
+def test_v2_managed_prefill_dispatch(invalid: str | tuple[int, int]) -> None:
     stage = _stage(cached_tokens=0 if invalid == "cached" else 16)
     query_tokens = 2 if invalid == "query" else 3
     scheduler_output = SimpleNamespace(
         gr_stage_metadata={"req": stage},
         num_scheduled_tokens={"req": query_tokens},
     )
+    computed, prompt = invalid if isinstance(invalid, tuple) else (16, 19)
     req_states = SimpleNamespace(
         req_id_to_index={} if invalid == "missing_req" else {"req": 0},
-        num_computed_tokens_np=np.array([16], dtype=np.int32),
-        prompt_len=SimpleNamespace(np=np.array([19], dtype=np.int32)),
+        num_computed_tokens_np=np.array([computed], dtype=np.int32),
+        prompt_len=SimpleNamespace(np=np.array([prompt], dtype=np.int32)),
     )
     runner = SimpleNamespace(req_states=req_states)
 
@@ -211,12 +217,38 @@ def test_v2_managed_prefill_dispatch(invalid: str) -> None:
                 manager.dispatch(
                     num_reqs=num_reqs, num_tokens=query_tokens, uniform_token_count=None
                 )
+            assert manager.dispatch_counts == {"FULL": 0, "PIECEWISE": 0, "NONE": 0}
         else:
             desc = manager.dispatch(
                 num_reqs=num_reqs, num_tokens=query_tokens, uniform_token_count=None
             )
             assert desc == full_desc
             assert manager.dispatch_counts["FULL"] == 1
+
+
+def test_v2_prefill_lengths_follow_request_ids() -> None:
+    stage = replace(
+        _stage(managed=False),
+        request_ids=("a", "b", "c"),
+        num_prompt_tokens=111,
+        num_prompt_tokens_by_request=(19, 37, 55),
+    )
+    output = SimpleNamespace(num_scheduled_tokens={"c": 7, "a": 3, "b": 5})
+    # Worker rows: B, C, unused, A. Neither stage nor scheduling order applies.
+    states = SimpleNamespace(
+        req_id_to_index={"b": 0, "c": 1, "a": 3},
+        num_computed_tokens_np=[32, 48, 0, 16],
+        prompt_len=SimpleNamespace(np=[37, 55, 0, 19]),
+    )
+    runner = SimpleNamespace(req_states=states)
+    assert is_prefill_phase_batch_v2(runner, output, expected_stage=stage)
+
+    # C is stale but still has seven query tokens.
+    states.num_computed_tokens_np[1] = 47
+    states.prompt_len.np[1] = 54
+    assert not is_prefill_phase_batch_v2(runner, output, expected_stage=stage)
+    assert is_prefill_phase_batch_v2(runner, output)
+    assert not is_prefill_phase_batch_v2(runner, output, require_fresh=True)
 
 
 def test_v2_managed_prefill_requires_gr_graph_manager() -> None:
